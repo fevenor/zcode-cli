@@ -1,0 +1,19 @@
+{
+  "name": "@zcode-cli/acp",
+  "version": "0.2.0",
+  "description": "Agent Client Protocol adapter: speaks ACP v1 over stdio, backed by a running zcode server.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@zcode-cli/server-client": "workspace:*",
+    "@agentclientprotocol/sdk": "2.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}

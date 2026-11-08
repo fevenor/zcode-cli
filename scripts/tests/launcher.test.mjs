@@ -1,0 +1,66 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import { once } from 'node:events';
+import { mkdtemp, mkdir, writeFile, readFile, symlink, rm, access, stat } from 'node:fs/promises';
+import { resolve, join } from 'node:path';
+
+const exec = promisify(execFile);
+const present = async path => access(path).then(() => true, () => false);
+test('ELF cache selection, reuse, concurrent extraction and lifetime-safe garbage collection', { timeout: 30000 }, async t => {
+  await mkdir('tmp', { recursive: true });
+  const dir = await mkdtemp(resolve('tmp/launcher-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const payload = join(dir, 'payload');
+  await mkdir(join(payload, 'app/dist'), { recursive: true });
+  await symlink(process.execPath, join(payload, 'node'));
+  await writeFile(join(payload, 'app/dist/bin.js'), "console.log('ready'); if(process.argv.includes('--hold')) process.stdin.resume();\n");
+  execFileSync('tar', ['-czf', join(dir, 'payload.tgz'), '-C', payload, '.']);
+  const archive = await readFile(join(dir, 'payload.tgz'));
+  const footer = Buffer.alloc(8); footer.writeBigUInt64LE(BigInt(archive.length));
+  const hashes = ['a'.repeat(64), 'b'.repeat(64)];
+  const binaries = [];
+  for (const hash of hashes) {
+    const path = join(dir, hash);
+    execFileSync('cc', ['-Wall', '-Wextra', '-Werror', `-DPAYLOAD_HASH="${hash}"`, 'scripts/launcher.c', '-o', path]);
+    await writeFile(path, Buffer.concat([await readFile(path), archive, footer]));
+    binaries.push(path);
+  }
+  // Test fixture environment only; never change the parent process's HOME.
+  const fixtureHome = join(dir, 'home');
+  await mkdir(fixtureHome);
+  const env = { ...process.env, HOME: fixtureHome, XDG_CACHE_HOME: '', ZCLI_CACHE: '' };
+  const run = (i = 0, extra = {}) => exec(binaries[i], [], { env: { ...env, ...extra }, timeout: 10000 });
+  const fallback = join(fixtureHome, '.cache/z-cli');
+  await run();
+  assert.ok(await present(join(fallback, hashes[0], '.ready')));
+  assert.equal((await stat(fallback)).mode & 0o777, 0o700);
+  const ready = await stat(join(fallback, hashes[0], '.ready'));
+  await run(0, { XDG_CACHE_HOME: 'relative-is-ignored' });
+  assert.equal((await stat(join(fallback, hashes[0], '.ready'))).ino, ready.ino);
+  const xdg = join(dir, 'xdg');
+  await Promise.all([run(0, { XDG_CACHE_HOME: xdg }), run(0, { XDG_CACHE_HOME: xdg })]);
+  assert.ok(await present(join(xdg, 'z-cli', hashes[0], '.ready')));
+  const cache = join(dir, 'override');
+  await run(0, { ZCLI_CACHE: cache, XDG_CACHE_HOME: xdg });
+  assert.ok(await present(join(cache, hashes[0], '.ready')));
+  const legacy = join(cache, 'c'.repeat(64));
+  await mkdir(legacy, { mode: 0o700 }); await writeFile(join(legacy, '.ready'), '');
+  const unrelated = join(cache, 'keep.txt'); await writeFile(unrelated, 'keep');
+  const symlinkHash = join(cache, 'd'.repeat(64)); await symlink(payload, symlinkHash);
+  const running = spawn(binaries[0], ['--hold'], { env: { ...env, ZCLI_CACHE: cache }, stdio: ['pipe', 'pipe', 'pipe'] });
+  const exited = once(running, 'exit');
+  t.after(() => { if (running.exitCode === null && running.signalCode === null) running.kill(); });
+  await once(running.stdout, 'data');
+  await run(1, { ZCLI_CACHE: cache });
+  assert.ok(await present(join(cache, hashes[0])), 'exec must retain the usage lock while Node is alive');
+  running.stdin.end(); await exited;
+  await run(1, { ZCLI_CACHE: cache });
+  assert.equal(await present(join(cache, hashes[0])), false, 'exited version is removed on the next launch');
+  assert.ok(await present(legacy), 'unmanaged legacy cache is preserved');
+  assert.ok(await present(unrelated)); assert.ok(await present(symlinkHash));
+  const unsafe = join(dir, 'unsafe'); await mkdir(unsafe, { mode: 0o755 });
+  await assert.rejects(run(0, { ZCLI_CACHE: unsafe }), /owned private directory/);
+  await assert.rejects(run(0, { ZCLI_CACHE: 'relative' }), /absolute path/);
+});

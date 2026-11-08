@@ -1,0 +1,23 @@
+{
+  "name": "@zcode-cli/tui",
+  "version": "0.2.0",
+  "description": "z-cli terminal UI: sessions and chat over a running zcode server.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@zcode-cli/server-client": "workspace:*",
+    "ink": "^6.0.0",
+    "react": "^19.0.0",
+    "@zcode/tui": "workspace:*",
+    "@zcode/contracts": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "typescript": "^5.9.0"
+  }
+}

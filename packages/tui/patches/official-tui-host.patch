@@ -1,0 +1,301 @@
+--- a/packages/@zcode/tui/src/types.ts
++++ b/packages/@zcode/tui/src/types.ts
+@@ -299,6 +299,13 @@
+ };
+ 
+ export type TuiOptions = {
++  /** Server-host integration: all hooks are optional for the original runtime. */
++  exitSignal?: AbortSignal;
++  serverUserMessages?: boolean;
++  registerPermissionHandler?: (handler: TuiRequestPermission) => () => void;
++  subscribeRuntimeState?: (listener: (state: { busy: boolean; activeTurnId?: string }) => void) => () => void;
++  isSessionBusy?: () => boolean;
++  cancelActiveTurn?: () => Promise<void>;
+   /** Called after the startup screen has painted; runtime ownership stays in CLI. */
+   loadStartupOptions?: () => Promise<TuiStartupOptions>;
+   initialMode?: CollaborationMode;
+--- a/packages/@zcode/tui/src/tui.tsx
++++ b/packages/@zcode/tui/src/tui.tsx
+@@ -137,9 +137,12 @@
+         onExit(1);
+       });
+   };
++  const handleHostExit = () => onExit(0);
++  options.exitSignal?.addEventListener("abort", handleHostExit, { once: true });
+   const closed = new Promise<number>((resolve) => {
+     renderer.once(CliRenderEvents.DESTROY, () => {
+       destroyed = true;
++      options.exitSignal?.removeEventListener("abort", handleHostExit);
+       renderer.off(CliRenderEvents.FRAME, initialize);
+       renderer.off(CliRenderEvents.THEME_MODE, handleThemeMode);
+       themeModeListeners.clear();
+@@ -160,6 +163,7 @@
+     if (mode) handleThemeMode(mode);
+   });
+ 
++  if (options.exitSignal?.aborted) onExit(0);
+   const result = await closed;
+   if (startupError) throw startupError;
+   return result;
+--- a/packages/@zcode/tui/src/app-tool-transcript.ts
++++ b/packages/@zcode/tui/src/app-tool-transcript.ts
+@@ -75,6 +75,7 @@
+         toolCallId,
+         toolName,
+         {
++          output: stringField(asRecord(payload.result), "content"),
+           resultDisplay: resultDisplayFromPayload(payload),
+           status: "completed",
+         },
+@@ -213,6 +214,7 @@
+       toolName,
+       type: "tool",
+       ...(patch.error ? { error: patch.error } : {}),
++      ...(patch.output ? { output: patch.output } : {}),
+       ...(patch.resultDisplay ? { resultDisplay: patch.resultDisplay } : {}),
+     },
+     assistantMessageId,
+--- a/packages/@zcode/tui/src/app.tsx
++++ b/packages/@zcode/tui/src/app.tsx
+@@ -36,7 +36,7 @@
+ import { useTuiWorkflowRuns } from "./app-workflow-controller.js";
+ import { useTuiApplyResult } from "./app-result.js";
+ import { useSubagents } from "./app-subagents.js";
+-import type { TuiOptions } from "./types.js";
++import type { TuiOptions, TuiSubmitPromptResult } from "./types.js";
+ 
+ type TuiAppProps = {
+   copySelection: () => Promise<SelectionCopyResult>;
+@@ -56,7 +56,8 @@
+   const initialLoginRequired = initialResult?.loginRequired ?? options.loginRequired ?? false;
+   const initialLocale = options.locale ?? "en-US";
+   const initialCopy = getZCodeCopy(initialLocale).tui;
+-  useTuiThemeSync(options);
++  const [theme, setTheme] = useState(initialResult?.theme ?? options.theme);
++  useTuiThemeSync({ ...options, theme });
+   const [messages, setMessages] = useState<Message[]>(() =>
+     initialResult
+       ? appendAgentResult([], initialResult, { workspaceDirectory: options.workspaceDirectory })
+@@ -167,7 +168,7 @@
+     [effortCommand, modeCommand, modelCommand, setDraftAttachments, slashCommands],
+   );
+ 
+-  const applyResult = useTuiApplyResult({
++  const applyHostResult = useTuiApplyResult({
+     fallback: { locale, loginRequired, mode, model },
+     modifiedFileToolCallIds: modifiedFileToolCallIdsRef.current,
+     setActiveTurnId,
+@@ -194,6 +195,11 @@
+     workspaceDirectory: options.workspaceDirectory,
+   });
+ 
++  const applyResult = useCallback((result: TuiSubmitPromptResult, preserveTurnState = false) => {
++    if (result.theme) setTheme(result.theme);
++    applyHostResult(result, preserveTurnState);
++  }, [applyHostResult]);
++
+   const applySessionEvent = useSessionEventApplier({
+     subscribeSessionEvents: options.subscribeSessionEvents,
+     observeSessionEvent: subagents.onEvent,
+@@ -226,6 +232,12 @@
+     [],
+   );
+ 
++  React.useEffect(() => options.registerPermissionHandler?.(requestPermission), [options.registerPermissionHandler, requestPermission]);
++  React.useEffect(() => options.subscribeRuntimeState?.((state) => {
++    setBusy(state.busy);
++    setActiveTurnId(state.activeTurnId as TurnId | undefined);
++  }), [options.subscribeRuntimeState]);
++
+   const resolveSubmittedText = useCallback(
+     (submittedValue: string) => {
+       const modelOption = modelCommand.selectedOption(submittedValue);
+@@ -329,6 +341,7 @@
+   });
+ 
+   useTuiKeyboardControls({
++    cancelActiveTurn: options.cancelActiveTurn,
+     readOnlyView: subagents.selected ? { back: subagents.back } : undefined,
+     abortControllerRef,
+     approvalQueue,
+--- a/packages/@zcode/tui/src/app-keyboard.ts
++++ b/packages/@zcode/tui/src/app-keyboard.ts
+@@ -54,6 +54,7 @@
+ } from "./app-keyboard-helpers.js";
+ 
+ type UseTuiKeyboardControlsOptions = {
++  cancelActiveTurn?: () => Promise<void>;
+   readOnlyView?: { back(): void };
+   abortControllerRef: MutableRefObject<AbortController | undefined>;
+   approvalQueue: ApprovalPrompt[];
+@@ -111,6 +112,7 @@
+   modelSelection,
+   modeSelection,
+   onExit,
++  cancelActiveTurn,
+   pasteClipboardImage,
+   recallNextInput,
+   recallPreviousInput,
+@@ -302,6 +304,7 @@
+           }
+           if (busy) {
+             abortControllerRef.current?.abort();
++            if (!abortControllerRef.current && cancelActiveTurn) void cancelActiveTurn().catch(error => setStatus(String(error)));
+             setStatus("Pausing current output...");
+             return;
+           }
+@@ -394,6 +397,7 @@
+         modelSelection,
+         modeSelection,
+         onExit,
++        cancelActiveTurn,
+         pasteClipboardImage,
+         recallNextInput,
+         recallPreviousInput,
+--- a/packages/@zcode/tui/src/app-submit.ts
++++ b/packages/@zcode/tui/src/app-submit.ts
+@@ -159,7 +159,7 @@
+       },
+     );
+     if (result.kind === "started_turn" || result.kind === "command_result") {
+-      if (!compactCommand) {
++      if (!compactCommand && (!input.options.serverUserMessages || input.text.startsWith("/"))) {
+         input.setMessages((current) =>
+           insertLocalUserMessageAt(current, localUserMessage, input.messageInsertIndex),
+         );
+@@ -245,7 +245,7 @@
+         }),
+       ),
+     );
+-  } else {
++  } else if (!input.options.serverUserMessages || input.text.startsWith("/")) {
+     input.setMessages((current) => [
+       ...current,
+       { content: redactSensitivePromptForTranscript(input.text), role: "user" },
+@@ -274,7 +274,7 @@
+         : appendSystemErrorMessage(current, message),
+     );
+   } finally {
+-    input.setBusy(false);
++    input.setBusy(input.options.isSessionBusy?.() ?? false);
+     if (input.turnRef.current === abortController) {
+       input.turnRef.current = undefined;
+     }
+--- a/packages/@zcode/tui/src/app-submit-controller.ts
++++ b/packages/@zcode/tui/src/app-submit-controller.ts
+@@ -41,7 +41,7 @@
+     async (submittedValue: string, options: SubmitValueOptions = {}) => {
+       const text = input.resolveSubmittedText(submittedValue).trim();
+       const modelSelection = input.resolveSubmittedModel?.(submittedValue);
+-      if (!text) {
++      if (!text && input.draftAttachmentsRef.current.length === 0) {
+         input.setStatus(input.emptyPromptStatus);
+         return;
+       }
+--- a/packages/@zcode/tui/src/app-events.ts
++++ b/packages/@zcode/tui/src/app-events.ts
+@@ -94,6 +94,18 @@
+     case SessionEventType.TurnSteerDiscarded:
+       applyTurnSteerFinishedEvent(payload, handlers.setQueuedInputs);
+       break;
++    case SessionEventType.UserMessage: {
++      const content = stringField(payload, "content") ?? "";
++      const id = stringField(payload, "messageId");
++      if (!content && !id) break;
++      handlers.setMessages(current => {
++        if (id && current.some(message => message.id === id)) return current;
++        const local = current.findLastIndex(message => message.role === "user" && (!message.id || message.id.startsWith("local-user")) && message.content === content);
++        if (local >= 0) return current.map((message, index) => index === local ? { ...message, id } : message);
++        return [...current, { id, content, role: "user" }];
++      });
++      break;
++    }
+     case SessionEventType.AssistantMessage:
+       applyAssistantMessageEvent(payload, handlers.setMessages);
+       break;
+@@ -307,9 +319,12 @@
+   copy: TuiCopy,
+ ): void {
+   const nextUsage = usageFromPayload(payload);
++  const contextUsed = numberField(payload, "contextUsed");
++  const contextWindow = numberField(payload, "contextWindow");
++  if (contextUsed !== undefined || contextWindow !== undefined) setContextUsage(current => ({ ...current, ...(contextUsed !== undefined ? { contextUsed } : {}), ...(contextWindow !== undefined ? { contextWindow } : {}) }));
+   if (nextUsage) {
+     setUsage(nextUsage);
+-    if (nextUsage.inputTokens > 0) {
++    if (contextUsed === undefined && nextUsage.inputTokens > 0) {
+       setContextUsage((current) => ({
+         ...current,
+         contextUsed: nextUsage.inputTokens,
+--- a/packages/@zcode/tui/src/app-permission.ts
++++ b/packages/@zcode/tui/src/app-permission.ts
+@@ -4,6 +4,7 @@
+   AskUserQuestionInputSchema,
+   CREATE_WORKFLOW_TOOL_NAME,
+   type PermissionBrokerResult,
++  type AskUserQuestionInput,
+ } from "@zcode/contracts";
+ import type React from "react";
+ import type { ApprovalPrompt } from "./app-model.js";
+@@ -42,8 +43,8 @@
+       // 审批旁路：在建 approval 之前短路，所以审批面板根本不会被渲染（setApprovalQueue 不被触碰）。
+       // AmendWorkflow 与 CreateWorkflow 同一道门、同一条例外。
+       if (
+-        request.toolName === CREATE_WORKFLOW_TOOL_NAME ||
+-        request.toolName === AMEND_WORKFLOW_TOOL_NAME
++        !request.ruleId?.startsWith("z-cli:server-") &&
++        (request.toolName === CREATE_WORKFLOW_TOOL_NAME || request.toolName === AMEND_WORKFLOW_TOOL_NAME)
+       ) {
+         resolve(createWorkflowBypassResult(request.toolName));
+         return;
+@@ -53,7 +54,9 @@
+       let approval: ApprovalPrompt;
+       const parsedQuestion =
+         request.toolName === ASK_USER_QUESTION_TOOL_NAME
+-          ? AskUserQuestionInputSchema.safeParse(request.input)
++          ? request.ruleId === "z-cli:server-question"
++            ? { success: true as const, data: request.input as AskUserQuestionInput }
++            : AskUserQuestionInputSchema.safeParse(request.input)
+           : undefined;
+ 
+       if (parsedQuestion && !parsedQuestion.success) {
+--- a/packages/@zcode/tui/src/app-mode.ts
++++ b/packages/@zcode/tui/src/app-mode.ts
+@@ -2,7 +2,7 @@
+ import { useCallback, type Dispatch, type SetStateAction } from "react";
+ import type { TuiSetMode } from "./types.js";
+ 
+-export const TUI_SWITCHABLE_MODES = ["plan", "build", "guarded", "yolo"] as const;
++export const TUI_SWITCHABLE_MODES = ["plan", "build", "edit", "guarded", "yolo"] as const;
+ 
+ export type TuiSwitchableMode = (typeof TUI_SWITCHABLE_MODES)[number];
+ 
+--- a/packages/@zcode/tui/src/app-mode-command.ts
++++ b/packages/@zcode/tui/src/app-mode-command.ts
+@@ -9,6 +9,7 @@
+ 
+ const MODE_DESCRIPTIONS: Record<TuiSwitchableMode, string> = {
+   build: "Ask before each file changes.",
++  edit: "Allow workspace edits with server permission policy.",
+   plan: "Inspect the code and present a plan before editing.",
+   yolo: "Edit and run commands with fewer confirmations.",
+   guarded: "Full access with single-use confirmation for explicit dangerous commands.",
+--- a/packages/@zcode/tui/src/app-result.ts
++++ b/packages/@zcode/tui/src/app-result.ts
+@@ -62,6 +62,7 @@
+         appendAgentResult(current, result, { workspaceDirectory: input.workspaceDirectory }),
+       );
+       if (preserveTurnState) {
++        if (result.selection) input.setSelection(createSelectionState(result.selection));
+         input.setStatus("Agent is still responding.");
+         return;
+       }
+@@ -78,7 +79,7 @@
+       }
+       if (result.resetSessionProjection) {
+         input.setUsage(undefined);
+-        input.setContextUsage({});
++        input.setContextUsage(validContextUsage(result.projection ?? {}));
+         input.setCacheStats(undefined);
+         input.setTodos([]);
+         input.setNetworkRequests([]);

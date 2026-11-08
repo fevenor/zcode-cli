@@ -1,0 +1,20 @@
+{
+  "name": "@zcode-cli/server-client",
+  "version": "0.2.0",
+  "description": "Client SDK for a running zcode server: discovery, ingress auth, channel RPC.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node ../../scripts/build-protocol.mjs"
+  },
+  "dependencies": {
+    "@zcode-cli/rpc": "workspace:*",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/ws": "^8.18.0",
+    "typescript": "^5.9.0"
+  }
+}

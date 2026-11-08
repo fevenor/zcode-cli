@@ -1,0 +1,15 @@
+{
+  "name": "@zcode-cli/rpc",
+  "version": "0.1.0",
+  "description": "Vendored from zcode-official @zcode/rpc (Apache-2.0). VS Code-style socket framing + multiplexed channels.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}

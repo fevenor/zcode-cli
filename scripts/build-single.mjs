@@ -1,0 +1,34 @@
+import {execFileSync} from 'node:child_process';
+import {readFile,writeFile,mkdir,rm,cp,copyFile,chmod,stat,readdir} from 'node:fs/promises';
+import {fileURLToPath} from 'node:url';
+import {join,dirname} from 'node:path';
+import {createHash} from 'node:crypto';
+import {releaseVersion} from './release-version.mjs';
+const root=fileURLToPath(new URL('../',import.meta.url));
+if(process.platform!=='linux'||!['x64','arm64'].includes(process.arch))throw new Error('Build natively on Linux x64 or arm64');
+const version=await releaseVersion();
+const deployedVersion=JSON.parse(await readFile(join(root,'dist/app/package.json'),'utf8')).version;
+if(deployedVersion!==version)throw new Error('dist/app version is stale; run pnpm build');
+const node=process.env.ZCLI_NODE_BINARY??process.execPath;
+const runtime=JSON.parse(execFileSync(node,['-p','JSON.stringify({platform:process.platform,arch:process.arch,version:process.version})'],{encoding:'utf8'}));
+if(runtime.platform!==process.platform||runtime.arch!==process.arch)throw new Error('Bundled Node must match the build host architecture');
+const work=join(root,'tmp/build-binary'),stage=join(work,'payload');
+await rm(work,{recursive:true,force:true});await mkdir(stage,{recursive:true});
+await cp(join(root,'dist/app'),join(stage,'app'),{recursive:true,dereference:false});
+await copyFile(node,join(stage,'node'));await chmod(join(stage,'node'),0o755);
+const nodeLicense=process.env.ZCLI_NODE_LICENSE??join(dirname(dirname(node)),'LICENSE');
+await copyFile(nodeLicense,join(stage,'NODE-LICENSE'));
+// Native dependencies retain their own licenses, worker scripts and package-relative assets.
+async function prune(dir){for(const entry of await readdir(dir,{withFileTypes:true})){const path=join(dir,entry.name);if(entry.isDirectory())await prune(path);else if(entry.isFile()&&(entry.name.endsWith('.map')||entry.name.endsWith('.tsbuildinfo')))await rm(path);}}
+await prune(stage);
+const archive=join(work,'payload.tar.gz');execFileSync('tar',['-czf',archive,'-C',stage,'.']);
+const payload=await readFile(archive),hash=createHash('sha256').update(payload).digest('hex');
+const launcher=join(work,'launcher');execFileSync('cc',['-O2','-Wall','-Wextra',`-DPAYLOAD_HASH="${hash}"`,join(root,'scripts/launcher.c'),'-o',launcher]);
+const elf=await readFile(launcher);
+if(elf.toString('hex',0,4)!=='7f454c46'||elf[4]!==2||elf[5]!==1||elf.readUInt16LE(18)!==({x64:62,arm64:183})[process.arch])throw new Error('C compiler produced the wrong ELF architecture');
+const footer=Buffer.alloc(8);footer.writeBigUInt64LE(BigInt(payload.length));
+const binary=join(root,'dist/z-cli');await writeFile(binary,Buffer.concat([await readFile(launcher),payload,footer]),{mode:0o755});await chmod(binary,0o755);
+const sha=createHash('sha256').update(await readFile(binary)).digest('hex');
+await writeFile(join(root,'dist/SHA256SUMS'),`${sha}  z-cli\n`);
+await writeFile(join(root,'dist/build-info.json'),JSON.stringify({version,platform:process.platform,arch:process.arch,node:runtime.version,bytes:(await stat(binary)).size,sha256:sha,payloadSha256:hash},null,2)+'\n');
+console.log(`Binary ready: ${binary} (${((await stat(binary)).size/1024/1024).toFixed(1)} MiB)`);

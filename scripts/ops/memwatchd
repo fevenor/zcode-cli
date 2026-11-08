@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+"""Sample trends every minute, capture pressure/OOM changes, never kill a process."""
+import importlib.machinery, os, time, pathlib
+module=importlib.machinery.SourceFileLoader('memwatch_capture',str(pathlib.Path(__file__).with_name('memwatch-capture'))).load_module()
+interval=float(os.environ.get('MEMWATCH_INTERVAL','5')); cooldown=float(os.environ.get('MEMWATCH_COOLDOWN','120'))
+thresholds=(float(os.environ.get('MEMWATCH_TH_FULL','20')),float(os.environ.get('MEMWATCH_TH_SOME','50')),int(os.environ.get('MEMWATCH_TH_AVAIL','307200')))
+last=0;last_sample=0;previous_oom=None
+print('memwatch v2: pressure + OOM counters + bounded minute trends',flush=True)
+while True:
+    now=time.monotonic(); pressure=module.read('/proc/pressure/memory');psi={}
+    for line in pressure.splitlines():
+        words=line.split();psi[words[0]]=float(words[1].split('=')[1])
+    avail=next((int(line.split()[1]) for line in module.read('/proc/meminfo').splitlines() if line.startswith('MemAvailable:')),0)
+    vmstat=dict(line.split() for line in module.read('/proc/vmstat').splitlines());oom=vmstat.get('oom_kill','0')
+    changed=previous_oom is not None and oom!=previous_oom;previous_oom=oom
+    reason='oom_kill counter increased' if changed else 'memory pressure' if psi.get('full',0)>=thresholds[0] or psi.get('some',0)>=thresholds[1] or avail<thresholds[2] else None
+    if changed or (reason and now-last>=cooldown):
+        module.subprocess.run([str(pathlib.Path(__file__).with_name('memwatch-capture')),reason],timeout=15);last=now
+    if now-last_sample>=60:
+        module.subprocess.run([str(pathlib.Path(__file__).with_name('memwatch-capture')),'--sample'],timeout=15);last_sample=now
+    time.sleep(interval)

@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""Bounded memory diagnostics. Never records argv, environments, or process content."""
+import datetime, glob, json, os, pathlib, subprocess, sys
+ROOT=pathlib.Path(os.environ.get('MEMWATCH_STATE_DIR',str(pathlib.Path.home()/'.local/state/memwatch')))
+ROOT.mkdir(parents=True,exist_ok=True,mode=0o700)
+def read(path):
+    try: return pathlib.Path(path).read_text().strip()
+    except (OSError,UnicodeError): return ''
+def sample():
+    mem={k:int(v.split()[0]) for line in read('/proc/meminfo').splitlines() for k,v in [line.split(':',1)]}
+    processes=[]
+    for path in glob.glob('/proc/[0-9]*'):
+        status=read(path+'/status'); fields=dict(line.split(':',1) for line in status.splitlines() if ':' in line)
+        rss=int(fields.get('VmRSS','0 kB').split()[0]); pid=int(path.rsplit('/',1)[1])
+        if rss: processes.append({'pid':pid,'ppid':int(fields.get('PPid','0')),'name':fields.get('Name','').strip(),'rssKiB':rss,'oomScore':read(path+'/oom_score'),'cgroup':read(path+'/cgroup')})
+    processes.sort(key=lambda p:p['rssKiB'],reverse=True)
+    for process in processes[:30]:
+        for key in ('cwd','exe'):
+            try: process[key]=os.readlink('/proc/'+str(process['pid'])+'/'+key)
+            except OSError: process[key]='unavailable'
+    groups=[]
+    for directory in sorted(set(glob.glob('/sys/fs/cgroup/user.slice/user-*.slice/user@*.service')+glob.glob('/sys/fs/cgroup/user.slice/user-*.slice/user@*.service/*'))):
+        if pathlib.Path(directory,'memory.current').exists():
+            groups.append({'path':directory,'currentBytes':read(directory+'/memory.current'),'maxBytes':read(directory+'/memory.max'),'events':read(directory+'/memory.events'),'pressure':read(directory+'/memory.pressure')})
+    zcode=[p for p in processes if p['name'] in ('zcode-cli','zcode-server')]
+    return {'time':datetime.datetime.now(datetime.timezone.utc).isoformat(),'availableKiB':mem.get('MemAvailable'),'swapFreeKiB':mem.get('SwapFree'),'psi':read('/proc/pressure/memory'),'zcode':{'count':len(zcode),'rssKiB':sum(p['rssKiB'] for p in zcode)},'top':processes[:30],'cgroups':groups}
+if __name__=='__main__':
+    value=sample()
+    if '--sample' in sys.argv:
+        value['top']=value['top'][:10]
+        path=ROOT/'samples.jsonl'
+        if path.exists() and path.stat().st_size>4*1024*1024: path.replace(ROOT/'samples.previous.jsonl')
+        with path.open('a') as f: f.write(json.dumps(value)+'\n')
+        path.chmod(0o600)
+    else:
+        value['reason']=' '.join(sys.argv[1:])[:512]
+        try: value['kernel']=subprocess.run(['journalctl','-k','--since','-10 minutes','-n','200','--no-pager'],capture_output=True,text=True,timeout=5).stdout
+        except (OSError,subprocess.TimeoutExpired): value['kernel']='unavailable'
+        path=ROOT/('snap-'+datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')+'.json')
+        path.write_text(json.dumps(value,indent=2)+'\n');path.chmod(0o600)
+        for old in sorted(ROOT.glob('snap-*'),key=lambda p:p.stat().st_mtime,reverse=True)[50:]: old.unlink()
+        print(path)

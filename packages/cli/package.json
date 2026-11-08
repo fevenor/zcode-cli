@@ -1,0 +1,22 @@
+{
+  "name": "@zcode-cli/cli",
+  "version": "0.2.0",
+  "description": "z-cli \u2014 terminal client (TUI) and ACP adapter for a running zcode server",
+  "type": "module",
+  "bin": {
+    "z-cli": "./dist/bin.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@zcode-cli/acp": "workspace:*",
+    "@zcode-cli/rpc": "workspace:*",
+    "@zcode-cli/server-client": "workspace:*",
+    "@zcode-cli/tui": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}

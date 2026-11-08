@@ -1,0 +1,24 @@
+{
+  "name": "zcode-cli",
+  "version": "0.2.0",
+  "private": true,
+  "description": "z-cli: terminal client (TUI) and ACP adapter for a running zcode server",
+  "packageManager": "pnpm@10.33.2",
+  "engines": {
+    "node": ">=22.16"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "build:binary": "node scripts/build-single.mjs",
+    "version:set": "node scripts/release-version.mjs set",
+    "test": "node scripts/test.mjs",
+    "test:live": "node scripts/tests/live-acp.mjs --exercise --mcp",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "2.4.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

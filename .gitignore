@@ -1,0 +1,9 @@
+node_modules/
+dist/
+*.log
+.DS_Store
+tmp/
+coverage/
+playground/
+*.tsbuildinfo
+__pycache__/
