@@ -49,22 +49,24 @@ export class FrameToEventMapper {
   private snapshot?: Snapshot;
   private generation = 0;
   reset(): void { this.rows.clear(); this.snapshot = undefined; this.generation++; }
-  seed(sessionId: string, rows: readonly Row[]): void { for (const row of rows) this.rows.set(`${sessionId}:${row.rowId}`, structuredClone(row)); }
+  seed(sessionId: string, rows: readonly Row[]): void { for (const row of rows) this.rows.set(`${sessionId}:${row.rowId}`, row); }
   private event(sessionId: string, row: Row, type: string, payload: unknown, suffix = ""): SessionEvent {
     return { id: `zcli:${this.generation}:${sessionId}:${row.rowId ?? "state"}:${type}:${suffix}`,
       sessionId, turnId: row.turnId || undefined, type, payload,
       timestamp: new Date(row.createdAt ?? Date.now()), traceId: "z-cli", sequenceNumber: row.createdAtSeq ?? 0 } as SessionEvent;
   }
-  mapSnapshot(snapshot: Snapshot, sink: FrameSink, replay = false): void {
+  mapSnapshot(snapshot: Snapshot, sink: FrameSink, replay = false, changedRows?: readonly Row[], removedRowIds: readonly number[] = [], rowAppends: readonly { rowId: number; path: string; append: string }[] = []): void {
     const previous = this.snapshot;
     this.snapshot = snapshot;
     if (replay && !previous) { this.seed(snapshot.sessionId, snapshot.rows.window); return; }
     // Headers may precede their final text in the same delta batch. Emit terminals last.
-    const rows = snapshot.rows.window;
-    for (const row of rows.filter(r => r.kind !== "turnHeader" || r.state === "running")) this.mapRow(snapshot.sessionId, "upsert", row, sink);
-    for (const row of rows.filter(r => r.kind === "turnHeader" && r.state !== "running")) this.mapRow(snapshot.sessionId, "upsert", row, sink);
-    if (JSON.stringify(previous?.config) !== JSON.stringify(snapshot.config)) sink(this.event(snapshot.sessionId, {}, "model_selected", { modelSelection: snapshot.config.modelSelection ?? { modelId: snapshot.config.model, providerId: snapshot.config.provider, options: { reasoningLevel: snapshot.config.thought } }, contextWindow: snapshot.usage?.contextWindow?.maxTokens }, String(snapshot.revision)));
-    if (snapshot.usage && JSON.stringify(previous?.usage) !== JSON.stringify(snapshot.usage)) {
+    for (const id of removedRowIds) this.rows.delete(`${snapshot.sessionId}:${id}`);
+    const rows = changedRows ?? snapshot.rows.window;
+    const appendByRow = new Map(rowAppends.filter(change => change.path === "text").map(change => [change.rowId, change.append]));
+    for (const row of rows) if (row.kind !== "turnHeader" || row.state === "running") this.mapRow(snapshot.sessionId, "upsert", row, sink, row.rowId === undefined ? undefined : appendByRow.get(row.rowId));
+    for (const row of rows) if (row.kind === "turnHeader" && row.state !== "running") this.mapRow(snapshot.sessionId, "upsert", row, sink);
+    if (previous?.config !== snapshot.config && JSON.stringify(previous?.config) !== JSON.stringify(snapshot.config)) sink(this.event(snapshot.sessionId, {}, "model_selected", { modelSelection: snapshot.config.modelSelection ?? { modelId: snapshot.config.model, providerId: snapshot.config.provider, options: { reasoningLevel: snapshot.config.thought } }, contextWindow: snapshot.usage?.contextWindow?.maxTokens }, String(snapshot.revision)));
+    if (snapshot.usage && previous?.usage !== snapshot.usage && JSON.stringify(previous?.usage) !== JSON.stringify(snapshot.usage)) {
       const usage = snapshot.usage.cumulative ?? {};
       sink(this.event(snapshot.sessionId, {}, "model_complete", { model: snapshot.config.model, contextUsed: snapshot.usage.contextWindow?.usedTokens, contextWindow: snapshot.usage.contextWindow?.maxTokens,
         usage: { ...usage, totalTokens: (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0) } }, String(snapshot.seq)));
@@ -75,16 +77,16 @@ export class FrameToEventMapper {
     for (const [id] of beforeQueue) if (!afterQueue.has(id)) sink(this.event(snapshot.sessionId, {}, "turn_steer_drained", { pendingInputIds: [id] }, `${snapshot.seq}:${id}`));
     for (const work of snapshot.backgroundWorks ?? []) {
       const old = (previous?.backgroundWorks ?? []).find((w: any) => w.workId === work.workId);
-      if (JSON.stringify(old) === JSON.stringify(work)) continue;
+      if (old === work || JSON.stringify(old) === JSON.stringify(work)) continue;
       const type = ["completed", "failed", "cancelled", "stopped"].includes(work.status) ? "background_task_completed" : old ? "background_task_updated" : "background_task_started";
       sink(this.event(snapshot.sessionId, {}, type, { ...work, taskId: work.workId, taskType: work.kind ?? work.type, command: work.title }, `${snapshot.seq}:${work.workId}`));
     }
   }
-  mapRow(sessionId: string, _op: string, row: Row, sink: FrameSink): void {
+  mapRow(sessionId: string, _op: string, row: Row, sink: FrameSink, appendedText?: string): void {
     const key = `${sessionId}:${row.rowId}`;
     const old = this.rows.get(key);
-    if (JSON.stringify(old) === JSON.stringify(row)) return;
-    this.rows.set(key, structuredClone(row));
+    if (old === row || (appendedText === undefined && JSON.stringify(old) === JSON.stringify(row))) return;
+    this.rows.set(key, row);
     const emit = (type: string, payload: unknown, suffix = "") => sink(this.event(sessionId, row, type, payload, suffix));
     if (row.kind === "turnHeader") {
       if (row.executionKind === "controlOnly") return;
@@ -100,7 +102,8 @@ export class FrameToEventMapper {
     } else if (row.kind === "assistantText" || row.kind === "reasoning") {
       const full = rowText(row), before = rowText(old ?? {});
       const id = `row-${row.rowId}`;
-      if (full.startsWith(before) && full.length > before.length) emit("model_streaming", { delta: full.slice(before.length), kind: row.kind === "reasoning" ? "reasoning_delta" : "text_delta", assistantMessageId: id }, String(full.length));
+      const delta = appendedText ?? (full.startsWith(before) ? full.slice(before.length) : "");
+      if (delta.length > 0) emit("model_streaming", { delta, kind: row.kind === "reasoning" ? "reasoning_delta" : "text_delta", assistantMessageId: id }, String(full.length));
       if (row.state !== "streaming" && old?.state !== row.state) emit("model_streaming", { delta: "", kind: row.kind === "reasoning" ? "reasoning_end" : "finish", assistantMessageId: id, done: true }, row.state);
     } else if (row.kind === "toolCall") {
       const base = { toolCallId: row.toolCallId, toolName: row.toolName };

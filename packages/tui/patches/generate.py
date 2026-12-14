@@ -1,10 +1,10 @@
-"""Regenerate the explicit integration patch without modifying vendored sources."""
+"""根据上游源码生成集成补丁，不修改源码副本。"""
 from pathlib import Path
 import difflib
 root = Path(__file__).resolve().parents[3]
 changes = {
  'packages/@zcode/tui/src/types.ts': [('export type TuiOptions = {', '''export type TuiOptions = {
-  /** Server-host integration: all hooks are optional for the original runtime. */
+  /** 服务端宿主提供的挂钩，上游运行环境可以省略。 */
   exitSignal?: AbortSignal;
   serverUserMessages?: boolean;
   registerPermissionHandler?: (handler: TuiRequestPermission) => () => void;
@@ -65,8 +65,50 @@ changes = {
  'packages/@zcode/tui/src/app-result.ts': [
  ('      if (preserveTurnState) {','      if (preserveTurnState) {\n        if (result.selection) input.setSelection(createSelectionState(result.selection));'),
  ('        input.setContextUsage({});','        input.setContextUsage(validContextUsage(result.projection ?? {}));')],
+ 'packages/@zcode/tui/src/app-transcript-components.tsx': [
+ ('            key: `${index}-${message.role}`,','            key: message.id ? `${message.role}-${message.id}` : `${index}-${message.role}`,')],
+ 'packages/@zcode/tui/src/app-markdown-theme.ts': [
+ ('export function createMarkdownSyntaxStyle(theme: TuiThemeTokens): SyntaxStyle | undefined {','''const markdownSyntaxStyleCache = new WeakMap<TuiThemeTokens, SyntaxStyle>();
+
+export function createMarkdownSyntaxStyle(theme: TuiThemeTokens): SyntaxStyle | undefined {
+  const cached = markdownSyntaxStyleCache.get(theme);
+  if (cached) return cached;'''),
+ ('    return SyntaxStyle.fromTheme(markdownSyntaxRules(theme));','''    const style = SyntaxStyle.fromTheme(markdownSyntaxRules(theme));
+    if (style) markdownSyntaxStyleCache.set(theme, style);
+    return style;''')],
+ 'packages/@zcode/tui/src/app-shiki-highlighter.ts': [
+ ('const HIGHLIGHT_TIMEOUT_MS = 2_500;','''const HIGHLIGHT_TIMEOUT_MS = 2_500;
+const MAX_HIGHLIGHT_INPUT_CHARS = 100_000;
+const MAX_HIGHLIGHT_CACHE_ENTRIES = 128;
+const MAX_HIGHLIGHT_CACHE_CHARS = 2_000_000;
+let highlightCacheChars = 0;'''),
+ ('  const theme = shikiThemeForMode(input.mode);\n  const cacheKey = `${theme}\\0${language}\\0${input.lines.join("\\n")}`;\n  if (highlightCache.has(cacheKey)) return highlightCache.get(cacheKey);','''  const source = input.lines.join("\\n");
+  if (source.length > MAX_HIGHLIGHT_INPUT_CHARS) return undefined;
+  const theme = shikiThemeForMode(input.mode);
+  const cacheKey = `${theme}\\0${language}\\0${source}`;
+  if (highlightCache.has(cacheKey)) {
+    const cached = highlightCache.get(cacheKey);
+    highlightCache.delete(cacheKey);
+    highlightCache.set(cacheKey, cached);
+    return cached;
+  }'''),
+ ('  highlightCache.set(cacheKey, highlighted);\n  return highlighted;','''  if (highlightCache.has(cacheKey)) return highlightCache.get(cacheKey);
+  const cacheChars = cacheKey.length + (highlighted?.reduce((total, line) => total + line.reduce((sum, token) => sum + token.text.length, 0), 0) ?? 0);
+  if (cacheChars <= MAX_HIGHLIGHT_CACHE_CHARS) {
+    while (highlightCache.size >= MAX_HIGHLIGHT_CACHE_ENTRIES || highlightCacheChars + cacheChars > MAX_HIGHLIGHT_CACHE_CHARS) {
+      const oldest = highlightCache.keys().next().value;
+      if (oldest === undefined) break;
+      const value = highlightCache.get(oldest);
+      highlightCacheChars -= oldest.length + (value?.reduce((total, line) => total + line.reduce((sum, token) => sum + token.text.length, 0), 0) ?? 0);
+      highlightCache.delete(oldest);
+    }
+    highlightCache.set(cacheKey, highlighted);
+    highlightCacheChars += cacheChars;
+  }
+  return highlighted;'''),
+ ('  highlightCache.clear();','  highlightCache.clear();\n  highlightCacheChars = 0;')],
 }
-# TuiSubmitPromptResult is not imported in the original app, so extend its existing type import.
+# 沿用上游已有的类型导入。
 name='packages/@zcode/tui/src/app.tsx'
 original=(root/name).read_text()
 if 'import type { TuiOptions }' in original:
@@ -81,4 +123,5 @@ for name, replacements in changes.items():
   assert new.count(a)==1,(name,a,new.count(a))
   new=new.replace(a,b)
  out.extend(difflib.unified_diff(old.splitlines(True),new.splitlines(True),fromfile='a/'+name,tofile='b/'+name))
-(root/'packages/tui/patches/official-tui-host.patch').write_text(''.join(out))
+# 省略空白上下文行的空格前缀，避免补丁文件本身引入行尾空格。
+(root/'packages/tui/patches/official-tui-host.patch').write_text(''.join('\n' if line == ' \n' else line for line in out))

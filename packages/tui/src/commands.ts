@@ -19,6 +19,7 @@ export const SLASH_COMMANDS: readonly TuiSlashCommandSuggestion[] = [
   { name: "new", aliases: ["clear"], summary: "新建会话", usage: "/new" },
   { name: "resume", aliases: ["continue"], summary: "选择已有会话", usage: "/resume [sessionId]" },
   { name: "close", summary: "关闭会话运行实例，保留历史", usage: "/close [sessionId]" },
+  { name: "older", summary: "载入更早的会话记录", usage: "/older" },
   { name: "rewind", summary: "恢复所选回复的文件检查点", usage: "/rewind [rowId]" },
   { name: "skill", summary: "查看或加载工作区技能", usage: "/skill [name] [task]" },
   { name: "goal", aliases: ["target"], summary: "设置或管理会话目标", usage: "/goal [objective|status|pause|resume|clear]" },

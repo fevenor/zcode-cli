@@ -1,12 +1,12 @@
 import { RequestError, type ClientCapabilities, type InitializeRequest, type InitializeResponse, type NewSessionRequest, type LoadSessionRequest, type ResumeSessionRequest, type PromptRequest, type PromptResponse, type SessionConfigOption, type SessionUpdate, type ListSessionsRequest, type ListSessionsResponse } from "@agentclientprotocol/sdk";
-import { ClientCore, CLIENT_VERSION, effectiveMode, type ClientSession, type Mode, type ModelSelection, type ModelOption, type ProtocolObject, type SessionOptions, type Snapshot } from "@zcode-cli/server-client";
+import { ClientCore, CLIENT_VERSION, effectiveMode, type ClientSession, type ConversationRow, type Mode, type ModelSelection, type ModelOption, type ProtocolObject, type SessionOptions, type Snapshot } from "@zcode-cli/server-client";
 import { absolutePath, mcpServers, promptInput, type ClientRequests } from "./content.js";
 import { SessionProjector } from "./projection.js";
 import { requestInteraction } from "./interactions.js";
 
 export interface AcpOptions { dataDir?: string; mode?: Mode; model?: ModelSelection }
-export type AcpCore = Pick<ClientCore, "connect" | "models" | "createSession" | "loadSession" | "listSessions" | "dispose">;
-export type AcpSession = Pick<ClientSession, "id" | "cwd" | "snapshot" | "rows" | "onChange" | "submit" | "cancel" | "compact" | "command" | "setMode" | "setModel" | "resolveInteraction" | "history" | "close" | "detach" | "delete" | "fork" | "upload">;
+export type AcpCore = Pick<ClientCore, "clientId" | "connect" | "models" | "createSession" | "loadSession" | "listSessions" | "dispose">;
+export type AcpSession = Pick<ClientSession, "id" | "cwd" | "snapshot" | "rows" | "onChange" | "submit" | "cancel" | "compact" | "command" | "setMode" | "setModel" | "resolveInteraction" | "historyPages" | "close" | "detach" | "delete" | "fork" | "upload">;
 interface AttachedSession {
   session: AcpSession;
   projector: SessionProjector;
@@ -15,6 +15,7 @@ interface AttachedSession {
   config: string;
   mode: string;
   active?: AbortController;
+  closing?: boolean;
   interactions: Map<string, AbortController>;
   turn?: Promise<PromptResponse>;
 }
@@ -28,6 +29,10 @@ export const MODES = [
 ];
 export const modelId = (model: { providerId: string; modelId: string }): string => `${encodeURIComponent(model.providerId)}/${encodeURIComponent(model.modelId)}`;
 
+const MAX_PENDING_ACP_UPDATES = 4096;
+const MAX_PENDING_ACP_BYTES = 16 * 1024 * 1024;
+interface QueuedUpdate { sessionId: string; update: SessionUpdate; bytes: number }
+
 /** ACP is a view of ClientCore. It never connects to a model or executes tools itself. */
 export class ZCodeAcpAgent {
   readonly core: AcpCore;
@@ -40,12 +45,22 @@ export class ZCodeAcpAgent {
   private locations = new Map<string, string>();
   private mutations = new Map<string, Promise<unknown>>();
   private catalog: ModelOption[] = [];
-  private outgoing: Promise<void> = Promise.resolve();
+  private connectionSignal?: AbortSignal;
+  private outgoingQueue: Array<QueuedUpdate | undefined> = [];
+  private outgoingHead = 0;
+  private outgoingCount = 0;
+  private outgoingBytes = 0;
+  private outgoingDrain?: Promise<void>;
+  private finishDrain?: () => void;
   private transportError?: unknown;
   notify: (method: string, params: unknown) => Promise<void> = async () => undefined;
   clientRpc: ClientRequests = { request: async method => { throw RequestError.methodNotFound(method); } };
 
-  constructor(options: AcpOptions = {}, core?: AcpCore) { this.core = core ?? new ClientCore(options); }
+  constructor(options: AcpOptions = {}, core?: AcpCore) {
+    this.core = core ?? new ClientCore(options);
+  }
+
+  bindConnectionSignal(signal: AbortSignal): void { this.connectionSignal = signal; }
 
   async initialize(params: InitializeRequest): Promise<InitializeResponse> {
     if (this.initialized || this.initializing) throw RequestError.invalidRequest(undefined, "Already initialized");
@@ -68,9 +83,10 @@ export class ZCodeAcpAgent {
     };
   }
 
-  private ready(): void {
+  private ready(closing = false): void {
     if (!this.initialized) throw RequestError.invalidRequest(undefined, "initialize must complete first");
     if (this.disposed) throw RequestError.invalidRequest(undefined, "Connection is closing");
+    if (this.transportError && !closing) throw this.transportError;
   }
   private get(id: string): AttachedSession {
     this.ready();
@@ -79,12 +95,57 @@ export class ZCodeAcpAgent {
     return attached;
   }
   private async refreshModels(): Promise<void> { this.catalog = (await this.core.models()).models; }
+  private failOutput(error: unknown): void {
+    if (this.transportError) return;
+    this.transportError = error || new Error("ACP output failed");
+    this.outgoingQueue = []; this.outgoingHead = 0; this.outgoingCount = 0; this.outgoingBytes = 0;
+    this.finishDrain?.();
+  }
   private emit(id: string, update: SessionUpdate): void {
-    this.outgoing = this.outgoing.then(() => this.notify("session/update", { sessionId: id, update })).catch(error => { this.transportError = error; });
+    if (this.transportError) return;
+    let bytes: number;
+    try { bytes = Buffer.byteLength(JSON.stringify({ sessionId: id, update })); }
+    catch (error) { this.failOutput(error); return; }
+    if (this.outgoingCount >= MAX_PENDING_ACP_UPDATES || this.outgoingBytes + bytes > MAX_PENDING_ACP_BYTES) {
+      this.failOutput(new Error("ACP output backlog exceeded its safety limit"));
+      return;
+    }
+    this.outgoingQueue.push({ sessionId: id, update, bytes });
+    this.outgoingCount++;
+    this.outgoingBytes += bytes;
+    if (!this.outgoingDrain) {
+      this.outgoingDrain = new Promise(resolve => { this.finishDrain = resolve; });
+      void this.drainOutgoing();
+    }
   }
   async flush(): Promise<void> {
-    await this.outgoing;
+    while (this.outgoingDrain && !this.transportError) await this.outgoingDrain;
     if (this.transportError) throw this.transportError;
+  }
+  private async drainOutgoing(): Promise<void> {
+    try {
+      while (this.outgoingHead < this.outgoingQueue.length) {
+        // 正在发送的消息计入上限，发送完成后立即释放引用。
+        const item = this.outgoingQueue[this.outgoingHead]!;
+        await this.notify("session/update", { sessionId: item.sessionId, update: item.update });
+        if (this.transportError) return;
+        this.outgoingQueue[this.outgoingHead++] = undefined;
+        this.outgoingCount--;
+        this.outgoingBytes -= item.bytes;
+        if (this.outgoingHead >= 1024 && this.outgoingHead * 2 >= this.outgoingQueue.length) {
+          this.outgoingQueue = this.outgoingQueue.slice(this.outgoingHead);
+          this.outgoingHead = 0;
+        }
+      }
+      this.outgoingQueue = [];
+      this.outgoingHead = 0;
+    } catch (error) {
+      this.failOutput(error);
+    } finally {
+      this.finishDrain?.();
+      this.finishDrain = undefined;
+      this.outgoingDrain = undefined;
+    }
   }
   private async notice(id: string, text: string): Promise<void> {
     this.emit(id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
@@ -126,15 +187,22 @@ export class ZCodeAcpAgent {
     this.locations.set(session.id, session.cwd);
     attached.unsubscribe = session.onChange(change => {
       if (change.type === "error") {
-        void this.notice(session.id, `Server connection error: ${change.error.message}`).catch(() => undefined);
-      } else if (change.type === "snapshot" && attached.stream) this.project(attached, change.snapshot);
+        if (!change.detached) void this.notice(session.id, `Server connection error: ${change.error.message}`).catch(() => undefined);
+      } else if (change.type === "snapshot" && attached.stream) {
+        attached.projector.removeRows(change.removedRowIds ?? []);
+        this.project(attached, change.snapshot, change.previous, change.changedRows, change.rowAppends);
+      }
     }, false);
     return attached;
   }
-  private project(attached: AttachedSession, snapshot: Snapshot): void {
+  private project(attached: AttachedSession, snapshot: Snapshot, previous?: Snapshot, changedRows?: readonly ConversationRow[],
+    appends?: readonly { rowId: number; path: string; append: string }[]): void {
     const { session, projector } = attached;
     if (!attached.active) this.observeInteractions(attached, snapshot);
-    for (const update of [...projector.project(snapshot.rows.window), ...projector.state(snapshot)]) this.emit(session.id, update);
+    const rows = changedRows ?? (previous === snapshot ? [] : snapshot.rows.window);
+    for (const update of projector.project(rows, false, this.core.clientId, appends)) this.emit(session.id, update);
+    for (const update of projector.state(snapshot)) this.emit(session.id, update);
+    if (previous?.config === snapshot.config) return;
     const config = this.configOptions(session);
     const encoded = JSON.stringify(config);
     if (attached.config !== encoded) {
@@ -170,7 +238,10 @@ export class ZCodeAcpAgent {
     absolutePath(params.cwd);
     if (params.systemPrompt != null) throw RequestError.invalidParams(undefined, "Client system prompts are not supported by the server adapter");
     if (params.additionalDirectories !== undefined && !Array.isArray(params.additionalDirectories)) throw RequestError.invalidParams(undefined, "additionalDirectories must be an array");
-    return { mcpServers: mcpServers(params.mcpServers ?? [], params.cwd), additionalDirectories: (params.additionalDirectories ?? []).map(path => absolutePath(path, "additionalDirectories")) };
+    return {
+      ...(params.mcpServers !== undefined ? { mcpServers: mcpServers(params.mcpServers, params.cwd) } : {}),
+      ...(params.additionalDirectories !== undefined ? { additionalDirectories: params.additionalDirectories.map(path => absolutePath(path, "additionalDirectories")) } : {}),
+    };
   }
   private commands(id: string): void {
     this.emit(id, { sessionUpdate: "available_commands_update", availableCommands: [
@@ -181,7 +252,7 @@ export class ZCodeAcpAgent {
   async sessionNew(params: NewSessionRequest) {
     this.ready();
     const options = this.lifecycleOptions(params);
-    const session = await this.core.createSession(params.cwd, options);
+    const session = await this.core.createSession(params.cwd, { ...options, mcpServers: options.mcpServers ?? [] });
     const attached = this.attach(session, true);
     attached.projector.seed(session.rows);
     this.commands(session.id);
@@ -198,10 +269,27 @@ export class ZCodeAcpAgent {
       const attached = this.attach(session, false);
       try {
         if (replay) {
-          for (const update of attached.projector.project(await session.history(), true)) this.emit(session.id, update);
+          const replayProjector = new SessionProjector();
+          let previousRowId = -Infinity;
+          for await (const page of session.historyPages()) {
+            if (page.some((row, index) => index > 0 && row.rowId <= page[index - 1]!.rowId) || (page[0] && page[0].rowId <= previousRowId)) {
+              throw new Error("History pages are not in ascending row order");
+            }
+            for (const row of page) {
+              previousRowId = row.rowId;
+              for (const update of replayProjector.project([row], true)) this.emit(session.id, update);
+            }
+            await this.flush();
+            replayProjector.retainRows(new Set(session.rows.map(row => row.rowId)));
+          }
+          attached.projector = replayProjector;
+          attached.stream = true;
+          this.project(attached, session.snapshot, undefined, session.rows);
         } else attached.projector.seed(session.rows);
-        attached.stream = true;
-        this.project(attached, session.snapshot);
+        if (!replay) {
+          attached.stream = true;
+          this.project(attached, session.snapshot, session.snapshot);
+        }
         this.commands(session.id);
         await this.flush();
         return this.sessionState(session);
@@ -267,20 +355,26 @@ export class ZCodeAcpAgent {
   }
   async sessionPrompt(params: PromptRequest, requestSignal?: AbortSignal): Promise<PromptResponse> {
     const attached = this.get(params.sessionId);
+    if (!attached.stream || attached.closing) throw new RequestError(-32003, "Session is loading or closing");
     if (attached.active) throw new RequestError(-32003, "A prompt is already active in this session");
     if (attached.session.snapshot.control.canStop) throw new RequestError(-32003, "Session already has a running turn");
     const controller = new AbortController();
     attached.active = controller;
-    const signal = requestSignal ? AbortSignal.any([controller.signal, requestSignal]) : controller.signal;
-    const operation = this.prompt(attached, params, signal);
+    // ACP 请求取消信号也会在连接断开时触发。会话取消由 session/cancel 处理，断连只分离本地视图。
+    const operation = this.prompt(attached, params, controller.signal, requestSignal);
     attached.turn = operation;
     try { return await operation; }
     finally { if (attached.active === controller) { attached.active = undefined; attached.turn = undefined; } }
   }
-  private async prompt(attached: AttachedSession, params: PromptRequest, signal: AbortSignal): Promise<PromptResponse> {
+  private async prompt(attached: AttachedSession, params: PromptRequest, signal: AbortSignal, requestSignal?: AbortSignal): Promise<PromptResponse> {
     const { session } = attached;
     try {
-      const input = await promptInput(params.prompt, session, this.capabilities, this.clientRpc, signal);
+      // ACP 请求信号只约束提交前的输入读取与上传。提交给服务端后，断开编辑器
+      // 应分离视图并让远端任务继续，由 session/cancel 单独负责显式取消。
+      const inputSignal = requestSignal ? AbortSignal.any([signal, requestSignal]) : signal;
+      const input = await promptInput(params.prompt, session, this.capabilities, this.clientRpc, inputSignal);
+      inputSignal.throwIfAborted();
+      this.ready();
       const command = input.attachments?.length ? undefined : input.text.trim();
       if (command === "/compact") {
         await session.compact(signal);
@@ -291,12 +385,16 @@ export class ZCodeAcpAgent {
         await this.notice(session.id, JSON.stringify(this.sessionState(session), null, 2));
         return { stopReason: "end_turn" };
       }
-      const result = await session.submit(input, { signal, onInteraction: (interaction, interactionSignal) => requestInteraction(session.id, interaction, this.capabilities, this.clientRpc, async update => { this.emit(session.id, update); await this.flush(); }, interactionSignal) });
+      const result = await session.submit(input, {
+        signal,
+        interactionSignal: this.connectionSignal,
+        onInteraction: (interaction, interactionSignal) => requestInteraction(session.id, interaction, this.capabilities, this.clientRpc, async update => { this.emit(session.id, update); await this.flush(); }, interactionSignal),
+      });
       this.project(attached, result.snapshot);
       await this.flush();
       return { stopReason: result.status === "cancelled" ? "cancelled" : "end_turn" };
     } catch (error) {
-      if (signal.aborted && error instanceof Error && error.name === "AbortError") { await this.flush(); return { stopReason: "cancelled" }; }
+      if ((signal.aborted || requestSignal?.aborted) && (error instanceof Error && error.name === "AbortError" || attached.closing)) { await this.flush(); return { stopReason: "cancelled" }; }
       throw error;
     }
   }
@@ -325,19 +423,21 @@ export class ZCodeAcpAgent {
     });
   }
   async sessionClose(params: { sessionId: string }) {
-    this.ready();
+    this.ready(true);
     return this.mutate(params.sessionId, async () => {
       const attached = this.sessions.get(params.sessionId);
       if (!attached) return {};
+      attached.closing = true;
       attached.active?.abort(new DOMException("Session closed", "AbortError"));
       for (const controller of attached.interactions.values()) controller.abort();
-      await attached.turn?.catch(() => undefined);
-      if (attached.session.snapshot.control.canStop) await this.stopAndWait(attached);
-      await attached.session.close();
+      // 服务端关闭生命周期统一停止任务并清理资源；先完成它，再回收本地提示请求。
+      try { await attached.session.close({ cancelRunning: true }); }
+      catch (error) { attached.closing = false; throw error; }
       attached.unsubscribe();
+      await attached.turn?.catch(() => undefined);
       for (const controller of attached.interactions.values()) controller.abort();
       this.sessions.delete(params.sessionId);
-      await this.flush();
+      if (!this.transportError) await this.flush();
       return {};
     });
   }
@@ -407,15 +507,14 @@ export class ZCodeAcpAgent {
     return this.disposal;
   }
   private async disposeResources(): Promise<void> {
+    this.failOutput(new Error("ACP connection closed"));
     for (const attached of this.sessions.values()) {
-      attached.active?.abort(new DOMException("ACP connection closed", "AbortError"));
+      // 编辑器断开时分离本地视图，服务端继续执行活动任务。
+      attached.unsubscribe();
       for (const controller of attached.interactions.values()) controller.abort();
     }
-    await Promise.allSettled([...this.sessions.values()].map(async attached => {
-      if (attached.active) await attached.turn?.catch(() => undefined);
-      attached.unsubscribe();
-    }));
-    this.sessions.clear();
     await this.core.dispose();
+    await Promise.allSettled([...this.sessions.values()].map(attached => attached.turn?.catch(() => undefined)));
+    this.sessions.clear();
   }
 }

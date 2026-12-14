@@ -20,7 +20,8 @@ export async function runTui(cwd: string, resumeSessionId?: string, options: Omi
     loadStartupOptions: () => host.loadStartupOptions(resumeSessionId),
     submitPrompt: host.submitPrompt, sendInput: host.sendInput, setMode: host.setMode,
     subscribeSessionEvents: host.subscribeSessionEvents, getMainSessionId: host.getMainSessionId,
-    listModelOptions: host.listModelOptions, listMcpServers: host.listMcpServers,
+    // 查询会启动工作区的外部工具进程，只在用户执行 /mcp 时请求。
+    listModelOptions: host.listModelOptions,
     listWorkspacePathSuggestions: host.listWorkspacePathSuggestions,
     readClipboardImage: host.readClipboardImage, writeClipboardText: host.writeClipboardText,
     recallPreviousInput: host.recallPreviousInput,

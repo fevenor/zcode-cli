@@ -35,9 +35,9 @@ export interface Snapshot extends ProtocolObject {
   queue: ProtocolObject;
 }
 export type SessionChange =
-  | { type: "snapshot"; snapshot: Snapshot; previous?: Snapshot; replay: boolean }
+  | { type: "snapshot"; snapshot: Snapshot; previous?: Snapshot; replay: boolean; changedRows?: readonly ConversationRow[]; removedRowIds?: readonly number[]; rowAppends?: readonly { rowId: number; path: string; append: string }[] }
   | { type: "connection"; state: "reconnecting" | "connected" }
-  | { type: "error"; error: Error };
+  | { type: "error"; error: Error; detached?: boolean };
 export interface SessionOptions {
   mode?: Mode;
   model?: ModelSelection;
@@ -59,4 +59,4 @@ export interface PromptInput {
 export interface TurnResult { sessionId: string; turnId: string; commandId: string; status: "completed" | "cancelled"; text: string; snapshot: Snapshot }
 export type InteractionAnswer = { optionId?: string; freeText?: string; action?: "accept" | "decline" | "cancel"; content?: ProtocolObject };
 export type InteractionHandler = (interaction: PendingInteraction, signal: AbortSignal) => Promise<InteractionAnswer>;
-export interface SubmitOptions { signal?: AbortSignal; onInteraction?: InteractionHandler }
+export interface SubmitOptions { signal?: AbortSignal; interactionSignal?: AbortSignal; onInteraction?: InteractionHandler }

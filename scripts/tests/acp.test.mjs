@@ -76,6 +76,37 @@ test('resource links use editor unsaved contents; images upload; unsupported aud
   assert.equal(session.submissions.length, 1);
 });
 
+test('ACP 请求取消后中止编辑器读取，不再提交任务', async t => {
+  const f = await fixture(t, { fs: { readTextFile: true } });
+  await f.initialize(); const { sessionId } = await f.create();
+  let requestSignal; let markStarted;
+  const started = new Promise(resolve => { markStarted = resolve; });
+  f.adapter.clientRpc = { request: (_method, _params, signal) => {
+    requestSignal = signal; markStarted();
+    return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new DOMException('Request aborted', 'AbortError')), { once: true }));
+  } };
+  const controller = new AbortController();
+  const pending = f.adapter.sessionPrompt({ sessionId, prompt: [{ type: 'resource_link', uri: 'file:///tmp/acp-fixture/a.txt', name: 'a.txt' }] }, controller.signal);
+  await started; controller.abort();
+  assert.equal((await pending).stopReason, 'cancelled');
+  assert.equal(requestSignal.aborted, true);
+  assert.equal(f.core.sessions.get(sessionId).submissions.length, 0);
+});
+
+test('编辑器忽略取消并迟到返回时也不再提交任务', async t => {
+  const f = await fixture(t, { fs: { readTextFile: true } });
+  await f.initialize(); const { sessionId } = await f.create();
+  let finishRead; let markStarted;
+  const started = new Promise(resolve => { markStarted = resolve; });
+  const result = new Promise(resolve => { finishRead = resolve; });
+  f.adapter.clientRpc = { request: () => { markStarted(); return result; } };
+  const controller = new AbortController();
+  const pending = f.adapter.sessionPrompt({ sessionId, prompt: [{ type: 'resource_link', uri: 'file:///tmp/acp-fixture/a.txt', name: 'a.txt' }] }, controller.signal);
+  await started; controller.abort(); finishRead({ content: 'late result' });
+  assert.equal((await pending).stopReason, 'cancelled');
+  assert.equal(f.core.sessions.get(sessionId).submissions.length, 0);
+});
+
 test('first frame, chunk suffixes, tool final state and simultaneous sessions stay isolated', async t => {
   const f = await fixture(t); await f.initialize();
   const a = await f.create('/tmp/a'); const b = await f.create('/tmp/b');
@@ -83,6 +114,9 @@ test('first frame, chunk suffixes, tool final state and simultaneous sessions st
   for (const { sessionId } of [a, b]) {
     const updates = f.updates.filter(u => u.sessionId === sessionId).map(u => u.update);
     assert.equal(updates.filter(u => u.sessionUpdate === 'agent_message_chunk').map(u => u.content.text).join(''), `${sessionId}: first + last`);
+    const answerChunks = updates.filter(u => u.sessionUpdate === 'agent_message_chunk');
+    assert.ok(answerChunks.every(u => u.messageId === 'row-4'));
+    assert.equal(updates.filter(u => u.sessionUpdate === 'user_message_chunk').length, 0, 'the editor must not receive its own prompt echo');
     assert.equal(updates.filter(u => u.sessionUpdate === 'agent_thought_chunk').map(u => u.content.text).join(''), 'thinking');
     assert.ok(updates.some(u => u.sessionUpdate === 'tool_call' && u.status === 'in_progress'));
     assert.ok(updates.some(u => u.sessionUpdate === 'tool_call_update' && u.status === 'completed' && u.content[0].content.text === 'file contents'));
@@ -95,6 +129,7 @@ test('load replays users, assistant and tools; resume omits conversation history
   const f = await fixture(t); await f.initialize(); const { sessionId } = await f.create();
   await f.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'history input' }] });
   await f.request('session/close', { sessionId });
+  assert.equal(f.updates.some(u => u.update.sessionUpdate === 'agent_message_chunk' && u.update.content?.text?.startsWith('Server connection error:')), false, 'normal close must not look like a server failure');
   f.updates.length = 0;
   await f.request('session/load', { sessionId, cwd: '/tmp/acp-fixture', mcpServers: [] });
   assert.ok(f.updates.some(u => u.update.sessionUpdate === 'user_message_chunk' && u.update.content.text === 'history input'));
@@ -102,12 +137,91 @@ test('load replays users, assistant and tools; resume omits conversation history
   const child = await f.request('_zcode/fork_session', { sessionId, cwd: '/tmp/acp-fixture', mcpServers: [] });
   assert.notEqual(child.sessionId, sessionId);
   await f.request('session/close', { sessionId }); f.updates.length = 0;
+  f.core.sessions.get(sessionId).historyPagesYielded = 0;
   await f.request('session/resume', { sessionId, cwd: '/tmp/acp-fixture' });
   assert.equal(f.updates.filter(u => /message_chunk|thought_chunk|tool_call/.test(u.update.sessionUpdate)).length, 0);
+  assert.equal(f.core.sessions.get(sessionId).historyPagesYielded, 0, 'resume must not page through history');
   assert.equal((await f.request('session/list', {})).sessions.length, 2);
   await f.request('session/delete', { sessionId: child.sessionId });
   await f.request('session/delete', { sessionId });
   assert.equal((await f.request('session/list', {})).sessions.length, 0);
+});
+
+test('实时显示其他客户端输入，过滤本地编辑器回显', async t => {
+  const f = await fixture(t); await f.initialize(); const { sessionId } = await f.create();
+  await f.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'local prompt' }] });
+  const session = f.core.sessions.get(sessionId);
+  session.rows = [...session.rows, row(5, 'userInput', { text: 'remote prompt', clientId: 'another-editor' })];
+  session.emit(); await f.adapter.flush();
+  const userUpdates = f.updates.filter(u => u.sessionId === sessionId && u.update.sessionUpdate === 'user_message_chunk');
+  assert.deepEqual(userUpdates.map(u => u.update.content.text), ['remote prompt']);
+  assert.equal(userUpdates[0].update.messageId, 'row-5');
+});
+
+test('正序回放历史时等当前页发送完成再读取下一页', async () => {
+  const core = new FakeCore();
+  const adapter = new ZCodeAcpAgent({}, core);
+  await adapter.initialize({ protocolVersion: 1, clientCapabilities: {} });
+  const session = await core.createSession('/tmp/acp-fixture', {});
+  session.rows = [row(1, 'assistantText', { text: 'first' }), row(2, 'assistantText', { text: 'second' }), row(3, 'assistantText', { text: 'third' })];
+  session.emit(); session.historyPageSize = 1;
+  let releaseFirst;
+  let notifyFirst;
+  const firstNotification = new Promise(resolve => { notifyFirst = resolve; });
+  const blocked = new Promise(resolve => { releaseFirst = resolve; });
+  const updates = [];
+  adapter.notify = async (_method, params) => { updates.push(params.update); if (updates.length === 1) { notifyFirst(); await blocked; } };
+  const loading = adapter.sessionLoad({ sessionId: session.id, cwd: session.cwd, mcpServers: [] });
+  await firstNotification;
+  assert.equal(session.historyPagesYielded, 1, 'the loader must wait for each page to flush');
+  session.rows[2] = { ...session.rows[2], text: 'third updated' };
+  session.emit();
+  releaseFirst();
+  await loading;
+  assert.deepEqual(updates.filter(u => u.sessionUpdate === 'agent_message_chunk').map(u => u.content.text), ['first', 'second', 'third', ' updated']);
+  assert.deepEqual(updates.filter(u => u.sessionUpdate === 'agent_message_chunk').map(u => u.messageId), ['row-1', 'row-2', 'row-3', 'row-3']);
+  assert.equal(session.historyPagesYielded, 3);
+  await adapter.dispose();
+});
+
+test('回放期间拒绝新输入，同步到达的历史行只发送一次', async () => {
+  const core = new FakeCore();
+  const adapter = new ZCodeAcpAgent({}, core);
+  await adapter.initialize({ protocolVersion: 1, clientCapabilities: {} });
+  const session = await core.createSession('/tmp/acp-fixture', {});
+  session.rows = [row(1, 'assistantText', { text: 'history' })];
+  session.emit();
+  let resumeHistory;
+  let historyStarted;
+  const started = new Promise(resolve => { historyStarted = resolve; });
+  const held = new Promise(resolve => { resumeHistory = resolve; });
+  const messages = [];
+  adapter.notify = async (_method, { update }) => {
+    if (update.sessionUpdate === 'agent_message_chunk') messages.push(update.content.text);
+  };
+  session.historyPages = async function* () { historyStarted(); await held; yield structuredClone(this.rows); };
+  const loading = adapter.sessionLoad({ sessionId: session.id, cwd: session.cwd, mcpServers: [] });
+  await started;
+  await assert.rejects(adapter.sessionPrompt({ sessionId: session.id, prompt: [{ type: 'text', text: 'too early' }] }), e => e.code === -32003);
+  assert.equal(session.submissions.length, 0);
+  session.rows.push(row(2, 'assistantText', { text: '同步到达' }));
+  session.emit();
+  resumeHistory();
+  await loading;
+  assert.deepEqual(messages, ['history', '同步到达']);
+  assert.equal((await adapter.sessionPrompt({ sessionId: session.id, prompt: [{ type: 'text', text: 'ready' }] })).stopReason, 'end_turn');
+  assert.equal(session.submissions.length, 1);
+  await adapter.dispose();
+});
+
+test('加载时区分省略附加目录与显式清空目录', async t => {
+  const f = await fixture(t); await f.initialize(); const { sessionId } = await f.create();
+  await f.request('session/close', { sessionId });
+  await f.request('session/load', { sessionId, cwd: '/tmp/acp-fixture', mcpServers: [] });
+  assert.equal(Object.hasOwn(f.core.loads.at(-1).options, 'additionalDirectories'), false);
+  await f.request('session/close', { sessionId });
+  await f.request('session/load', { sessionId, cwd: '/tmp/acp-fixture', mcpServers: [], additionalDirectories: [] });
+  assert.deepEqual(f.core.loads.at(-1).options.additionalDirectories, []);
 });
 
 test('permission preserves option IDs and never promotes custom permission to allow_always', async () => {
@@ -144,6 +258,17 @@ test('concurrent prompt rejected and cancellation returns cancelled after active
   assert.equal((await running).stopReason, 'cancelled');
 });
 
+test('ACP 文本增量只发送新增内容，移除旧行后可以重新回放', () => {
+  const projector = new SessionProjector();
+  const initial = row(3, 'assistantText', { text: 'a'.repeat(100_000) });
+  projector.seed([initial]);
+  const next = { ...initial, text: initial.text + '尾部' };
+  const updates = projector.project([next], false, undefined, [{ rowId: 3, path: 'text', append: '尾部' }]);
+  assert.deepEqual(updates.map(update => update.content.text), ['尾部']);
+  assert.deepEqual(projector.project([{ ...next }]), []);
+  projector.removeRows([3]);
+  assert.equal(projector.project([next])[0].content.text.length, next.text.length);
+});
 test('projector removes completed plan and deduplicates reconnect snapshots', () => {
   const projector = new SessionProjector();
   const rows = [row(1, 'assistantText', { text: 'hello' })];
@@ -181,13 +306,27 @@ test('load handles already-pending interaction exactly once without a new model 
 test('close cancels an owned prompt and waits before freeing runtime', async t => {
   const f = await fixture(t); await f.initialize(); const { sessionId } = await f.create();
   let started; const ready = new Promise(resolve => started = resolve);
-  f.core.behavior = async (session, _input, { signal }) => { started(); await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true })); await new Promise(resolve => setTimeout(resolve, 10)); assert.equal(session.closed, false); return session.result('cancelled'); };
+  f.core.behavior = async (session, _input, { signal }) => { started(); await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true })); await new Promise(resolve => setTimeout(resolve, 10)); assert.equal(session.closed, true); return session.result('cancelled'); };
   const running = f.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'wait' }] }); await ready;
   await f.request('session/close', { sessionId });
   assert.equal((await running).stopReason, 'cancelled'); assert.equal(f.core.sessions.get(sessionId).closed, true);
+  assert.deepEqual(f.core.sessions.get(sessionId).closeCalls.at(-1), { cancelRunning: true });
 });
 
-test('EOF disposal cancels owned prompt, shares cleanup promise and never cancels external work', async t => {
+test('显式关闭会话时释放后台任务并保留历史', async t => {
+  const f = await fixture(t); await f.initialize(); const { sessionId } = await f.create();
+  const session = f.core.sessions.get(sessionId);
+  session.rows = [row(1, 'assistantText', { text: 'persistent answer' })]; session.emit();
+  session.snapshot.backgroundWorks = [{ workId: 'background-1', kind: 'bash', status: 'running' }];
+  session.emit();
+  await f.request('session/close', { sessionId });
+  assert.deepEqual(session.closeCalls.at(-1), { cancelRunning: true });
+  assert.equal(session.closed, true);
+  assert.equal(session.rows[0].text, 'persistent answer');
+  assert.equal(f.updates.some(u => u.sessionId === sessionId && u.update.sessionUpdate === 'agent_message_chunk' && u.update.content?.text?.startsWith('Server connection error:')), false);
+});
+
+test('输入流结束时分离活动会话并保留服务端任务', async t => {
   const f = await fixture(t); await f.initialize();
   const a = await f.create('/tmp/own'); const b = await f.create('/tmp/external');
   const external = f.core.sessions.get(b.sessionId); external.snapshot.control.canStop = true;
@@ -196,7 +335,91 @@ test('EOF disposal cancels owned prompt, shares cleanup promise and never cancel
   const running = f.request('session/prompt', { sessionId: a.sessionId, prompt: [{ type: 'text', text: 'wait' }] }); await ready;
   const first = f.adapter.dispose(); const second = f.adapter.dispose();
   assert.equal(first, second); await first;
-  assert.equal((await running).stopReason, 'cancelled'); assert.equal(external.cancelled, undefined); assert.equal(f.core.disposed, true);
+  await assert.rejects(running, e => e.code === -32001 && /detached/.test(e.message));
+  assert.equal(f.core.sessions.get(a.sessionId).cancelled, undefined);
+  assert.equal(external.cancelled, undefined); assert.equal(external.detached, true); assert.equal(f.core.disposed, true);
+});
+
+test('断开 ACP 连接后已提交的任务继续执行', async t => {
+  const f = await fixture(t); await f.initialize(); const { sessionId } = await f.create();
+  const session = f.core.sessions.get(sessionId);
+  let started;
+  const ready = new Promise(resolve => { started = resolve; });
+  f.core.behavior = async (_session, _input, { signal }) => { started(); await new Promise((resolve, reject) => { signal.addEventListener('abort', () => reject(new Error('prompt was aborted')), { once: true }); }); };
+  const running = f.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'continue remotely' }] });
+  await ready;
+  f.connection.close(); await f.connection.closed; await f.adapter.dispose();
+  await assert.rejects(running);
+  assert.equal(session.cancelled, undefined);
+  assert.equal(session.closed, false);
+  assert.equal(session.detached, true);
+});
+
+test('提交后仅使用 session/cancel 显式停止任务', async t => {
+  const f = await fixture(t); await f.initialize(); const { sessionId } = await f.create();
+  let taskSignal; let markStarted;
+  const started = new Promise(resolve => { markStarted = resolve; });
+  f.core.behavior = async (session, _input, options) => {
+    taskSignal = options.signal;
+    markStarted();
+    await new Promise(resolve => options.signal.addEventListener('abort', resolve, { once: true }));
+    return session.result('cancelled');
+  };
+  const requestController = new AbortController();
+  const pending = f.adapter.sessionPrompt({ sessionId, prompt: [{ type: 'text', text: 'wait for explicit cancellation' }] }, requestController.signal);
+  await started; requestController.abort();
+  assert.equal(taskSignal.aborted, false);
+  assert.equal(f.core.sessions.get(sessionId).cancelled, undefined);
+  await f.adapter.sessionCancel({ sessionId });
+  assert.equal((await pending).stopReason, 'cancelled');
+  assert.equal(taskSignal.aborted, true);
+});
+
+test('重新连接 ACP 后接手断连时尚未回答的问题', async t => {
+  let interactionStarted;
+  const started = new Promise(resolve => { interactionStarted = resolve; });
+  const f = await fixture(t, { elicitation: { form: {} } }, {
+    'elicitation/create': () => { interactionStarted(); return new Promise(() => {}); },
+  });
+  await f.initialize(); const { sessionId } = await f.create();
+  const session = f.core.sessions.get(sessionId);
+  let interactionSignal; let interactionEnded;
+  const ended = new Promise(resolve => { interactionEnded = resolve; });
+  let taskSignal;
+  f.core.behavior = async (current, _input, options) => {
+    taskSignal = options.signal;
+    const interaction = { interactionId: 'input', kind: 'userInput', payload: { prompt: 'Choose', freeText: true }, anchorRowId: null };
+    current.snapshot.pendingInteractions = [interaction];
+    current.emit();
+    const controller = new AbortController();
+    interactionSignal = AbortSignal.any([controller.signal, options.interactionSignal]);
+    void options.onInteraction(interaction, interactionSignal).catch(() => interactionEnded());
+    await new Promise(resolve => options.signal.addEventListener('abort', resolve, { once: true }));
+    current.cancelled = true;
+    return current.result('cancelled');
+  };
+  const running = f.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'continue after a question' }] });
+  await started; f.connection.close(); await f.connection.closed; await ended;
+  assert.equal(interactionSignal.aborted, true);
+  assert.equal(taskSignal.aborted, false);
+  await f.adapter.dispose();
+  await assert.rejects(running);
+  assert.equal(session.cancelled, undefined);
+  assert.equal(session.closed, false);
+  assert.equal(session.detached, true);
+  assert.equal(session.snapshot.control.canStop, true);
+  assert.equal(session.snapshot.pendingInteractions.length, 1);
+
+  const resumed = new ZCodeAcpAgent({}, f.core);
+  await resumed.initialize({ protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } });
+  let replayedInput = false;
+  resumed.clientRpc = { request: async method => { assert.equal(method, 'elicitation/create'); replayedInput = true; return { action: 'accept', content: { answer: 'ready' } }; } };
+  await resumed.sessionResume({ sessionId, cwd: session.cwd, mcpServers: [] });
+  for (let i = 0; i < 20 && !session.answers.length; i++) await new Promise(resolve => setTimeout(resolve, 1));
+  assert.equal(replayedInput, true);
+  assert.equal(session.answers[0].answer.content.answer, 'ready');
+  assert.equal(session.snapshot.pendingInteractions.length, 0);
+  await resumed.dispose();
 });
 
 test('cancellation cannot mask a server transport failure as cancelled', async t => {
@@ -216,6 +439,50 @@ test('compact completes only when authoritative core completion resolves', async
   const pending = f.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: '/compact' }] }).then(result => { done = true; return result; });
   await ready; await new Promise(resolve => setTimeout(resolve, 10)); assert.equal(done, false);
   finish(); assert.equal((await pending).stopReason, 'end_turn');
+});
+
+test('ACP 发送失败会唤醒正在等待的请求并拒绝后续输入', async t => {
+  const f = await fixture(t); await f.initialize(); const { sessionId } = await f.create();
+  const session = f.core.sessions.get(sessionId);
+  let rejectWrite;
+  f.adapter.notify = () => new Promise((_resolve, reject) => { rejectWrite = reject; });
+  session.rows = [row(1, 'assistantText', { text: '测试' })];
+  session.emit();
+  const flushed = f.adapter.flush();
+  rejectWrite(new Error('输出通道已关闭'));
+  await assert.rejects(flushed, /输出通道已关闭/);
+  await assert.rejects(f.adapter.sessionPrompt({ sessionId, prompt: [{ type: 'text', text: '测试' }] }), /输出通道已关闭/);
+  assert.equal(session.submissions.length, 0);
+});
+
+test('ACP 通知队列在连续发送和回收后保持顺序', async t => {
+  const f = await fixture(t); await f.initialize(); const { sessionId } = await f.create();
+  const session = f.core.sessions.get(sessionId);
+  const ids = [];
+  f.adapter.notify = async (_method, { update }) => {
+    if (update.sessionUpdate === 'agent_message_chunk') ids.push(update.messageId);
+  };
+  for (let batch = 0; batch < 3; batch++) {
+    session.rows = Array.from({ length: 1600 }, (_, i) => row(batch * 1600 + i, 'assistantText', { text: '测试' }));
+    session.emit();
+    await f.adapter.flush();
+  }
+  assert.deepEqual(ids, Array.from({ length: 4800 }, (_, i) => `row-${i}`));
+});
+
+test('ACP 通知积压超限后拒绝新输入，仍可显式关闭会话', async t => {
+  const f = await fixture(t); await f.initialize(); const { sessionId } = await f.create();
+  let release;
+  const blocked = new Promise(resolve => { release = resolve; });
+  f.adapter.notify = async () => blocked;
+  const session = f.core.sessions.get(sessionId);
+  session.rows = Array.from({ length: 5000 }, (_, index) => row(index + 10, 'assistantText', { text: 'x' }));
+  session.emit();
+  await assert.rejects(f.adapter.flush(), /backlog exceeded/);
+  await assert.rejects(f.adapter.sessionPrompt({ sessionId, prompt: [{ type: 'text', text: 'must not submit' }] }), /backlog exceeded/);
+  assert.equal(session.submissions.length, 0);
+  await f.request('session/close', { sessionId });
+  release();
 });
 
 test('SDK NDJSON rejects malformed JSON and batches, handles split UTF-8 and clean EOF', async () => {

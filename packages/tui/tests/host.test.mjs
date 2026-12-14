@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { TuiHost } from '../dist/host.js';
+import { ClientSession } from '@zcode-cli/server-client';
 import { SLASH_COMMANDS, parseSlash } from '../dist/commands.js';
 import { FrameToEventMapper, restoreRows } from '../dist/events-map.js';
 import { requestInteraction } from '../dist/interactions.js';
@@ -20,6 +21,7 @@ class FakeSession {
   onChange(listener, replay = true) { this.listeners.add(listener); if (replay) listener({ type: 'snapshot', snapshot: this.snapshot, replay: true }); return () => this.listeners.delete(listener); }
   update(patch) { const previous = this.snapshot; this.snapshot = { ...previous, seq: previous.seq + 1, ...patch }; for (const listener of this.listeners) listener({ type: 'snapshot', snapshot: this.snapshot, previous, replay: false }); }
   async history() { return this.rows; }
+  async historyPage(beforeRowId, limit = 200) { const rows = [...this.rows].sort((a, b) => a.rowId - b.rowId).filter(row => beforeRowId === undefined || row.rowId < beforeRowId); this.calls.push(['historyPage', beforeRowId, limit]); return rows.slice(-limit); }
   async detach() { this.calls.push(['detach']); }
   async close() { this.calls.push(['close']); }
   async setMode(mode) { this.calls.push(['mode', mode]); this.update({ config: { ...this.snapshot.config, mode: mode === 'plan' ? 'guarded' : mode, planEnabled: mode === 'plan' } }); }
@@ -112,6 +114,39 @@ test('resume selection carries stable IDs and ambiguous prefixes are rejected', 
   assert.equal(core.calls.find(c => c[0] === 'load')[2], 'session-1');
   await assert.rejects(host.submitPrompt('/resume session-', opts()), /不唯一/);
   await assert.rejects(host.submitPrompt('/resume 1', opts()), /找不到/);
+});
+test('TUI 恢复和翻页使用真实客户端分页，每次最多请求 200 行', async () => {
+  const { host, core } = harness();
+  const rows = Array.from({ length: 650 }, (_, index) => row(index + 1, 'userInput', { text: `prompt-${index + 1}`, origin: 'realUser' }));
+  const requests = [];
+  core.rpc = async (_channel, method, { beforeRowId, limit }) => {
+    assert.equal(method, 'conversationRowsRangeV4');
+    assert.ok(limit <= 200);
+    requests.push([beforeRowId, limit]);
+    const available = rows.filter(row => beforeRowId === undefined || row.rowId < beforeRowId);
+    return { rows: available.slice(-limit), hasMore: available.length > limit, atLogEpoch: 'epoch', atSeq: 1, atRevision: 1 };
+  };
+  const session = new ClientSession(core, { workspacePath: '/tmp' }, 'session-1', false);
+  session.state = { ...snapshot(session.id), rows: { window: rows.slice(-100), totalCount: rows.length } };
+  core.loadSession = async () => session;
+  const resumed = await host.submitPrompt('/resume session-1', opts());
+  assert.equal(resumed.restoredMessages.length, 400);
+  assert.deepEqual(requests, [[undefined, 200], [451, 200]]);
+  const older = await host.submitPrompt('/older', opts());
+  assert.equal(older.restoredMessages.length, 600);
+  assert.equal(older.resetSessionProjection, true);
+  assert.equal(older.restoredMessages[0].content, 'prompt-51');
+  assert.equal((await host.submitPrompt('/older', opts())).restoredMessages.length, 650);
+  assert.match((await host.submitPrompt('/older', opts())).response, /开头/);
+  assert.deepEqual(requests.slice(2), [[251, 200], [51, 200], [1, 200]]);
+});
+test('已订阅完整历史时只恢复最近 400 行，不重复读取', async () => {
+  const { host, session } = harness();
+  session.snapshot.rows.window = Array.from({ length: 650 }, (_, index) => row(index + 1, 'userInput', { text: String(index + 1), origin: 'realUser' }));
+  const resumed = await host.submitPrompt('/resume session-1', opts());
+  assert.equal(resumed.restoredMessages.length, 400);
+  assert.equal(session.calls.some(call => call[0] === 'historyPage'), false);
+  assert.equal((await host.submitPrompt('/older', opts())).restoredMessages.length, 600);
 });
 test('/clear uses official new-session semantics and /quit requests renderer exit', async () => {
   const { host, core, exited } = harness();
@@ -269,4 +304,12 @@ test('reconnect snapshot emits only the missing text suffix', () => {
   s.rows.window = [row(1, 'assistantText', { text: 'a', state: 'streaming' })]; mapper.mapSnapshot(s, e => events.push(e));
   mapper.mapSnapshot({ ...s, seq: 2, rows: { window: [row(1, 'assistantText', { text: 'abc', state: 'complete' })] } }, e => events.push(e), true);
   assert.equal(events.filter(e => e.payload.kind === 'text_delta').map(e => e.payload.delta).join(''), 'abc');
+});
+test('不可变行的增量直接透传追加文本，跳过长前缀比较', () => {
+  const mapper = new FrameToEventMapper(), events = [], s = snapshot('s');
+  const before = row(1, 'assistantText', { text: 'x'.repeat(100_000), state: 'streaming' });
+  s.rows.window = [before]; mapper.mapSnapshot(s, e => events.push(e));
+  const after = { ...before, text: `${before.text}tail` };
+  mapper.mapSnapshot({ ...s, seq: 2, rows: { window: [after] } }, e => events.push(e), false, [after], [], [{ rowId: 1, path: 'text', append: 'tail' }]);
+  assert.deepEqual(events.filter(e => e.type === 'model_streaming' && e.payload.kind === 'text_delta').map(e => e.payload.delta), ['x'.repeat(100_000), 'tail']);
 });

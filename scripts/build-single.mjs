@@ -14,7 +14,7 @@ const runtime=JSON.parse(execFileSync(node,['-p','JSON.stringify({platform:proce
 if(runtime.platform!==process.platform||runtime.arch!==process.arch)throw new Error('Bundled Node must match the build host architecture');
 const work=join(root,'tmp/build-binary'),stage=join(work,'payload');
 await rm(work,{recursive:true,force:true});await mkdir(stage,{recursive:true});
-await cp(join(root,'dist/app'),join(stage,'app'),{recursive:true,dereference:false});
+await cp(join(root,'dist/app'),join(stage,'app'),{recursive:true,dereference:false,verbatimSymlinks:true});
 await copyFile(node,join(stage,'node'));await chmod(join(stage,'node'),0o755);
 const nodeLicense=process.env.ZCLI_NODE_LICENSE??join(dirname(dirname(node)),'LICENSE');
 await copyFile(nodeLicense,join(stage,'NODE-LICENSE'));

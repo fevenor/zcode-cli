@@ -6,6 +6,7 @@ import { ZCodeAcpAgent, type AcpOptions } from "./agent.js";
 export function createAcpApp(adapter: ZCodeAcpAgent = new ZCodeAcpAgent()): AgentApp {
   const app = agent();
   app.onConnect(connection => {
+    adapter.bindConnectionSignal(connection.signal);
     adapter.notify = (method, params) => connection.client.notify(method, params);
     adapter.clientRpc = { request: (method, params, signal) => connection.client.request(method, params, { cancellationSignal: signal, stopWaitingOnCancel: true }) };
     void connection.closed.finally(() => adapter.dispose()).catch(error => console.error(`[z-cli-acp] cleanup: ${error instanceof Error ? error.message : String(error)}`));

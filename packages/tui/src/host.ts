@@ -48,6 +48,7 @@ export class TuiHost {
   private connected?: Promise<void>;
   private sessionList: ProtocolObject[] = [];
   private historyInputs: Array<{ text: string; attachments?: any[] }> = [];
+  private transcriptRows = new Map<number, ConversationRow>();
   private connectionState = "connected";
   private permissionHandler?: SubmitOptions["requestPermission"];
   private ongoingInteractions = new Map<string, AbortController>();
@@ -119,17 +120,24 @@ export class TuiHost {
     this.session = session;
     this.mapper.reset();
     this.workflowCursor.clear();
-    if (restored) this.mapper.seed(session.id, session.rows);
+    if (!restored) this.transcriptRows.clear();
+    const firstLoaded = this.transcriptRows.keys().next().value;
     this.detachEvents = session.onChange(change => {
       if (this.session !== session) return;
-      if (change.type === "error") { this.notice(change.error.message); return; }
+      if (change.type === "error") { if (!change.detached) this.notice(change.error.message); return; }
       if (change.type === "connection") { this.connectionState = change.state; if (change.state === "reconnecting") this.notice("与服务端的连接中断，正在重连；输入将在连接恢复后由服务端确认。"); return; }
       this.mode = effectiveMode(change.snapshot);
       this.selection = change.snapshot.config.modelSelection ?? { providerId: change.snapshot.config.provider, modelId: change.snapshot.config.model, options: { reasoningLevel: change.snapshot.config.thought } };
-      this.mapper.mapSnapshot(change.snapshot, this.emit, change.replay);
+      // 服务端的订阅窗口和用户已读的历史页不一定重合。逐行更新，翻页时才整理显示顺序。
+      for (const id of change.removedRowIds ?? []) this.transcriptRows.delete(id);
+      for (const row of change.changedRows ?? change.snapshot.rows.window) {
+        if (firstLoaded !== undefined && row.rowId < firstLoaded && !this.transcriptRows.has(row.rowId)) continue;
+        this.transcriptRows.set(row.rowId, row);
+      }
+      this.mapper.mapSnapshot(change.snapshot, this.emit, change.replay, change.changedRows, change.removedRowIds, change.rowAppends);
       for (const sink of this.runtimeSinks) sink(this.runtimeState());
       void this.resolvePendingInteractions();
-      if (change.snapshot.workflowRuns && JSON.stringify(change.previous?.workflowRuns) !== JSON.stringify(change.snapshot.workflowRuns)) void this.refreshWorkflowEvents();
+      if (change.snapshot.workflowRuns && change.previous?.workflowRuns !== change.snapshot.workflowRuns) void this.refreshWorkflowEvents();
     });
   }
   private async active(): Promise<ClientSession> {
@@ -140,8 +148,11 @@ export class TuiHost {
   private requireSession(): ClientSession { if (!this.session) throw new Error("当前没有会话；先发送消息或使用 /new。"); return this.session; }
   private async replaceSession(next: ClientSession): Promise<TuiSubmitPromptResult> {
     const old = this.session;
-    const rows = await next.history();
+    const recent = next.rows.length >= 400 || next.snapshot.rows.totalCount === next.rows.length
+      ? next.rows.slice(-400) : await next.historyPage(undefined, 400);
+    this.transcriptRows = new Map(recent.map(row => [row.rowId, row]));
     this.attach(next, true);
+    const rows = [...this.transcriptRows.values()];
     this.historyInputs = rows.filter(r => r.kind === "userInput" && r.origin === "realUser").map(r => ({ text: r.text ?? "" }));
     if (old && old !== next) {
       if (old.owned && !old.snapshot.control.canStop && !old.snapshot.backgroundWorks.some(w => w.status === "running")) await old.close();
@@ -286,6 +297,19 @@ export class TuiHost {
         return { ...result, response: notice };
       }
       case "close": return this.closeSessionCommand(args, options);
+      case "older": {
+        if (args) throw new Error(commandHelp(name));
+        const session = this.requireSession();
+        const oldest = this.transcriptRows.keys().next().value;
+        if (oldest === undefined) return this.result("已到会话记录的开头。");
+        const older = await session.historyPage(oldest, 200);
+        if (session !== this.session || oldest !== this.transcriptRows.keys().next().value) throw new Error("会话记录已变化，请重新载入。");
+        if (!older.length) return this.result("已到会话记录的开头。");
+        const rows = [...older, ...this.transcriptRows.values()];
+        this.transcriptRows = new Map(rows.map(row => [row.rowId, row]));
+        this.historyInputs = rows.filter(row => row.kind === "userInput" && row.origin === "realUser").slice(-500).map(row => ({ text: row.text ?? "" }));
+        return this.result("", { resetSessionProjection: true, restoredMessages: restoreRows(rows), projection: this.contextUsage(session.snapshot) });
+      }
       case "resume": {
         await this.connect();
         if (!args) {
@@ -469,6 +493,7 @@ export class TuiHost {
     if (session === this.session) {
       this.detachEvents?.(); this.detachEvents = undefined; this.session = undefined;
       this.mapper.reset(); this.historyInputs = []; this.interactionController.abort();
+      this.transcriptRows.clear();
       for (const sink of this.runtimeSinks) sink({ busy: false });
       return this.result(`会话 ${id} 的运行实例已关闭，历史已保留。`, { resetSessionProjection: true, restoredMessages: [] });
     }

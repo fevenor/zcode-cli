@@ -1,0 +1,17 @@
+--- a/packages/@zcode/shared/src/zcode-protocol-v4/rows.ts
++++ b/packages/@zcode/shared/src/zcode-protocol-v4/rows.ts
+@@ -400,6 +400,14 @@
+     attempt: z.number(),
+     reasonCode: z.string(),
+   }),
++  // 兼容 ZCode 4.2 在快照和历史行中新增的受管工作树创建结果。
++  z.object({
++    type: z.literal("worktreeCreated"),
++    path: z.string(),
++    sha: z.string(),
++    ref: z.string().nullable(),
++    output: z.string(),
++  }),
+   // workspace 域动作在时间线上的回执。
+   z.object({
+     type: z.literal("checkpointRestored"),

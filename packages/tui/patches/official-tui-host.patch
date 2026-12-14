@@ -2,9 +2,9 @@
 +++ b/packages/@zcode/tui/src/types.ts
 @@ -299,6 +299,13 @@
  };
- 
+
  export type TuiOptions = {
-+  /** Server-host integration: all hooks are optional for the original runtime. */
++  /** 服务端宿主提供的挂钩，上游运行环境可以省略。 */
 +  exitSignal?: AbortSignal;
 +  serverUserMessages?: boolean;
 +  registerPermissionHandler?: (handler: TuiRequestPermission) => () => void;
@@ -32,7 +32,7 @@
 @@ -160,6 +163,7 @@
      if (mode) handleThemeMode(mode);
    });
- 
+
 +  if (options.exitSignal?.aborted) onExit(0);
    const result = await closed;
    if (startupError) throw startupError;
@@ -63,7 +63,7 @@
  import { useSubagents } from "./app-subagents.js";
 -import type { TuiOptions } from "./types.js";
 +import type { TuiOptions, TuiSubmitPromptResult } from "./types.js";
- 
+
  type TuiAppProps = {
    copySelection: () => Promise<SelectionCopyResult>;
 @@ -56,7 +56,8 @@
@@ -79,7 +79,7 @@
 @@ -167,7 +168,7 @@
      [effortCommand, modeCommand, modelCommand, setDraftAttachments, slashCommands],
    );
- 
+
 -  const applyResult = useTuiApplyResult({
 +  const applyHostResult = useTuiApplyResult({
      fallback: { locale, loginRequired, mode, model },
@@ -88,7 +88,7 @@
 @@ -194,6 +195,11 @@
      workspaceDirectory: options.workspaceDirectory,
    });
- 
+
 +  const applyResult = useCallback((result: TuiSubmitPromptResult, preserveTurnState = false) => {
 +    if (result.theme) setTheme(result.theme);
 +    applyHostResult(result, preserveTurnState);
@@ -100,7 +100,7 @@
 @@ -226,6 +232,12 @@
      [],
    );
- 
+
 +  React.useEffect(() => options.registerPermissionHandler?.(requestPermission), [options.registerPermissionHandler, requestPermission]);
 +  React.useEffect(() => options.subscribeRuntimeState?.((state) => {
 +    setBusy(state.busy);
@@ -112,7 +112,7 @@
        const modelOption = modelCommand.selectedOption(submittedValue);
 @@ -329,6 +341,7 @@
    });
- 
+
    useTuiKeyboardControls({
 +    cancelActiveTurn: options.cancelActiveTurn,
      readOnlyView: subagents.selected ? { back: subagents.back } : undefined,
@@ -122,7 +122,7 @@
 +++ b/packages/@zcode/tui/src/app-keyboard.ts
 @@ -54,6 +54,7 @@
  } from "./app-keyboard-helpers.js";
- 
+
  type UseTuiKeyboardControlsOptions = {
 +  cancelActiveTurn?: () => Promise<void>;
    readOnlyView?: { back(): void };
@@ -257,23 +257,23 @@
 +            ? { success: true as const, data: request.input as AskUserQuestionInput }
 +            : AskUserQuestionInputSchema.safeParse(request.input)
            : undefined;
- 
+
        if (parsedQuestion && !parsedQuestion.success) {
 --- a/packages/@zcode/tui/src/app-mode.ts
 +++ b/packages/@zcode/tui/src/app-mode.ts
 @@ -2,7 +2,7 @@
  import { useCallback, type Dispatch, type SetStateAction } from "react";
  import type { TuiSetMode } from "./types.js";
- 
+
 -export const TUI_SWITCHABLE_MODES = ["plan", "build", "guarded", "yolo"] as const;
 +export const TUI_SWITCHABLE_MODES = ["plan", "build", "edit", "guarded", "yolo"] as const;
- 
+
  export type TuiSwitchableMode = (typeof TUI_SWITCHABLE_MODES)[number];
- 
+
 --- a/packages/@zcode/tui/src/app-mode-command.ts
 +++ b/packages/@zcode/tui/src/app-mode-command.ts
 @@ -9,6 +9,7 @@
- 
+
  const MODE_DESCRIPTIONS: Record<TuiSwitchableMode, string> = {
    build: "Ask before each file changes.",
 +  edit: "Allow workspace edits with server permission policy.",
@@ -299,3 +299,94 @@
          input.setCacheStats(undefined);
          input.setTodos([]);
          input.setNetworkRequests([]);
+--- a/packages/@zcode/tui/src/app-transcript-components.tsx
++++ b/packages/@zcode/tui/src/app-transcript-components.tsx
+@@ -83,7 +83,7 @@
+             copy,
+             expandedWorkflowRunIds,
+             index,
+-            key: `${index}-${message.role}`,
++            key: message.id ? `${message.role}-${message.id}` : `${index}-${message.role}`,
+             message,
+             terminalWidth,
+             workflowCardsByToolCallId,
+--- a/packages/@zcode/tui/src/app-markdown-theme.ts
++++ b/packages/@zcode/tui/src/app-markdown-theme.ts
+@@ -52,9 +52,15 @@
+   ];
+ }
+
++const markdownSyntaxStyleCache = new WeakMap<TuiThemeTokens, SyntaxStyle>();
++
+ export function createMarkdownSyntaxStyle(theme: TuiThemeTokens): SyntaxStyle | undefined {
++  const cached = markdownSyntaxStyleCache.get(theme);
++  if (cached) return cached;
+   try {
+-    return SyntaxStyle.fromTheme(markdownSyntaxRules(theme));
++    const style = SyntaxStyle.fromTheme(markdownSyntaxRules(theme));
++    if (style) markdownSyntaxStyleCache.set(theme, style);
++    return style;
+   } catch {
+     return undefined;
+   }
+--- a/packages/@zcode/tui/src/app-shiki-highlighter.ts
++++ b/packages/@zcode/tui/src/app-shiki-highlighter.ts
+@@ -6,6 +6,10 @@
+ const SHIKI_LIGHT_THEME = "github-light";
+ const SHIKI_THEMES = [SHIKI_DARK_THEME, SHIKI_LIGHT_THEME] as const;
+ const HIGHLIGHT_TIMEOUT_MS = 2_500;
++const MAX_HIGHLIGHT_INPUT_CHARS = 100_000;
++const MAX_HIGHLIGHT_CACHE_ENTRIES = 128;
++const MAX_HIGHLIGHT_CACHE_CHARS = 2_000_000;
++let highlightCacheChars = 0;
+
+ const LANGUAGE_BY_FILENAME: Record<string, BundledLanguage> = {
+   dockerfile: "dockerfile",
+@@ -58,9 +62,16 @@
+   const language = inferShikiLanguage(input.filePath);
+   if (!language) return undefined;
+
++  const source = input.lines.join("\n");
++  if (source.length > MAX_HIGHLIGHT_INPUT_CHARS) return undefined;
+   const theme = shikiThemeForMode(input.mode);
+-  const cacheKey = `${theme}\0${language}\0${input.lines.join("\n")}`;
+-  if (highlightCache.has(cacheKey)) return highlightCache.get(cacheKey);
++  const cacheKey = `${theme}\0${language}\0${source}`;
++  if (highlightCache.has(cacheKey)) {
++    const cached = highlightCache.get(cacheKey);
++    highlightCache.delete(cacheKey);
++    highlightCache.set(cacheKey, cached);
++    return cached;
++  }
+
+   const highlighted = await withTimeout(
+     tokenizeLines({
+@@ -70,7 +81,19 @@
+     }),
+     HIGHLIGHT_TIMEOUT_MS,
+   );
+-  highlightCache.set(cacheKey, highlighted);
++  if (highlightCache.has(cacheKey)) return highlightCache.get(cacheKey);
++  const cacheChars = cacheKey.length + (highlighted?.reduce((total, line) => total + line.reduce((sum, token) => sum + token.text.length, 0), 0) ?? 0);
++  if (cacheChars <= MAX_HIGHLIGHT_CACHE_CHARS) {
++    while (highlightCache.size >= MAX_HIGHLIGHT_CACHE_ENTRIES || highlightCacheChars + cacheChars > MAX_HIGHLIGHT_CACHE_CHARS) {
++      const oldest = highlightCache.keys().next().value;
++      if (oldest === undefined) break;
++      const value = highlightCache.get(oldest);
++      highlightCacheChars -= oldest.length + (value?.reduce((total, line) => total + line.reduce((sum, token) => sum + token.text.length, 0), 0) ?? 0);
++      highlightCache.delete(oldest);
++    }
++    highlightCache.set(cacheKey, highlighted);
++    highlightCacheChars += cacheChars;
++  }
+   return highlighted;
+ }
+
+@@ -78,6 +101,7 @@
+   highlighterPromise = undefined;
+   loadedLanguages.clear();
+   highlightCache.clear();
++  highlightCacheChars = 0;
+ }
+
+ async function tokenizeLines(input: {

@@ -173,7 +173,7 @@ export class ClientCore {
   async loadSession(cwd: string, id: string, options: { mcpServers?: ProtocolObject[]; additionalDirectories?: string[] } = {}): Promise<ClientSession> {
     const workspace = await this.workspace(cwd, true);
     const existing = this.sessions.get(`${workspace.workspacePath}\0${id}`);
-    if (options.mcpServers?.length || options.additionalDirectories?.length) {
+    if (options.mcpServers !== undefined || options.additionalDirectories !== undefined) {
       await this.rpc('zcode-agent', 'resumeSession', { ...workspace, sessionId: id,
         ...(options.mcpServers ? { mcpServers: options.mcpServers.map(server => zcodeProtocolMcpServerSchema.parse(server)) } : {}),
         ...(options.additionalDirectories ? { additionalDirectories: options.additionalDirectories } : {}),
@@ -261,7 +261,7 @@ export class ClientCore {
     if (this.closed) return;
     // Idle sessions created by this client may release their runtime. Shared/running sessions only detach.
     for (const session of [...this.sessions.values()]) {
-      if (session.owned && session.snapshot && !session.snapshot.control.canStop && !session.snapshot.backgroundWorks.some(w => w.status === 'running'))
+      if (session.owned && !session.hasPendingOperation && session.snapshot && !session.snapshot.control.canStop && !session.snapshot.backgroundWorks.some(w => ['running', 'pending'].includes(w.status)))
         await session.close().catch(() => {});
       else await session.detach().catch(() => {});
     }

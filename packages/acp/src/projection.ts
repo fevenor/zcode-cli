@@ -9,44 +9,59 @@ export class SessionProjector {
   private title: string | undefined;
 
   seed(rows: ConversationRow[]): void {
-    for (const row of rows) this.rows.set(row.rowId, structuredClone(row));
+    this.rows.clear();
+    // Core 已保证行对象不可变，适配器可共享引用，避免为快照再复制历史。
+    for (const row of rows) this.rows.set(row.rowId, row);
   }
 
-  project(rows: ConversationRow[], replay = false): SessionUpdate[] {
+  removeRows(ids: readonly number[]): void {
+    for (const id of ids) this.rows.delete(id);
+  }
+
+  retainRows(rowIds: ReadonlySet<number>): void {
+    for (const rowId of this.rows.keys()) if (!rowIds.has(rowId)) this.rows.delete(rowId);
+  }
+
+  project(rows: readonly ConversationRow[], replay = false, ownClientId?: string,
+    appends?: readonly { rowId: number; path: string; append: string }[]): SessionUpdate[] {
     const updates: SessionUpdate[] = [];
+    const suffixes = appends?.length ? new Map(appends.filter(item => item.path === "text").map(item => [item.rowId, item.append])) : undefined;
     for (const row of [...rows].sort((a, b) => a.rowId - b.rowId)) {
       const old = this.rows.get(row.rowId);
-      if (JSON.stringify(old) === JSON.stringify(row)) continue;
-      this.rows.set(row.rowId, structuredClone(row));
+      if (old === row) continue;
+      this.rows.set(row.rowId, row);
       if (row.visibility === "hidden" || row.kind === "turnHeader") continue;
       if (["assistantText", "reasoning", "userInput"].includes(row.kind)) {
-        // The current client already owns its prompt. History and other clients' input
-        // are replayed by load; local live user echoes would duplicate editor messages.
-        if (row.kind === "userInput" && !replay) continue;
+        // 编辑器已显示自己的输入。其他客户端的输入和历史回放仍需发送。
+        if (row.kind === "userInput" && !replay && row.clientId && row.clientId === ownClientId) continue;
         const text = typeof row.text === "string" ? row.text : "";
         const before = typeof old?.text === "string" ? old.text : "";
-        // ACP chunks cannot retract text. A server rewrite is a fresh message, explicitly marked.
-        const rewritten = old && !text.startsWith(before);
-        const delta = rewritten ? text : text.slice(before.length);
+        // 只有已接收完整前缀时才直接透传追加片段。重连或整行改写时重新比较。
+        const suffix = suffixes?.get(row.rowId);
+        const incremental = old && suffix !== undefined && before.length + suffix.length === text.length;
+        const rewritten = old && !incremental && !text.startsWith(before);
+        const delta = incremental ? suffix : rewritten ? text : text.slice(before.length);
         if (delta) updates.push({
           sessionUpdate: row.kind === "userInput" ? "user_message_chunk" : row.kind === "reasoning" ? "agent_thought_chunk" : "agent_message_chunk",
           content: { type: "text", text: delta },
+          messageId: `row-${row.rowId}`,
           _meta: { zcode: { rowId: row.rowId, turnId: row.turnId, ...(rewritten ? { replacesPrevious: true } : {}) } },
         });
-        if (replay && row.kind === "userInput" && !old) {
+        if (row.kind === "userInput" && !old) {
           for (const attachment of row.attachments ?? []) {
             if (typeof attachment.ref !== "string") continue;
             updates.push({ sessionUpdate: "user_message_chunk", content: {
               type: "resource_link", uri: attachment.ref, name: attachment.fileName ?? "Attachment",
               ...(attachment.mime ? { mimeType: attachment.mime } : {}),
-            } });
+            }, messageId: `row-${row.rowId}` });
           }
         }
       } else if (row.kind === "toolCall") {
+        if (old && JSON.stringify(old) === JSON.stringify(row)) continue;
         const tool = toolProjection(row);
         updates.push(old ? { sessionUpdate: "tool_call_update", ...tool } : { sessionUpdate: "tool_call", ...tool });
       } else if (row.kind === "artifact" && !old && typeof row.ref === "string") {
-        updates.push({ sessionUpdate: "agent_message_chunk", content: { type: "resource_link", uri: row.ref, name: row.displayName ?? "Artifact", mimeType: row.mimeType } });
+        updates.push({ sessionUpdate: "agent_message_chunk", content: { type: "resource_link", uri: row.ref, name: row.displayName ?? "Artifact", mimeType: row.mimeType }, messageId: `row-${row.rowId}` });
       }
     }
     return updates;
